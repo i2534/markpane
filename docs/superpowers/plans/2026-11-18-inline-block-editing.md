@@ -392,3 +392,22 @@ git commit -m "test(edit): 片段编辑回归与真机验证"
 4. **编辑器容器随内容伸缩并遮住下方若干行**（`updateEditRange`），而不是固定块高内部滚动——避免 1 行段落只能看到 22 px 输入区。
 5. **保存链路用 OPFS 真句柄验证**：BOM（EF BB BF）、CRLF、末尾换行在写回后均保持，只有被编辑的文本变化。
 6. **未做**：Windows/Linux 真机双击 `.md` 的端到端验证（需要 vmcp/桌面环境，留待真机阶段）；`mermaid` 块的增量渲染（当前走冻结）。
+
+## 最终评审与修复（2026-11-18）
+
+独立评审（fresh context）在 `5c0943f` 上给出 2 Critical / 6 Important / 2 Minor，全部复现后一次修复完毕（`662c41c`）：
+
+| # | 级别 | 问题 | 修复 |
+|---|---|---|---|
+| 1 | Critical | 结束编辑丢弃 textarea 终值（防抖窗口内点别处/Ctrl+Enter 丢最后输入） | `finishBlockEdit` 先应用终值再收尾 |
+| 2 | Critical | 外部改动自动重载不刷新 BOM/EOL/保存基线，之后保存会把 CRLF 整篇改回 LF | 重载改 `arrayBuffer` + 重置 `savedText/lastStamp/fileEol/fileBom` |
+| 3 | Important | 整篇重渲染后 undo 必失败；拆分编辑撤销会复制内容 | undo 改为整篇快照回放（20 步 / 8 MB 上限） |
+| 4 | Important | 清空块未确认、残留空行、不可撤销 | 确认后连同后随分隔空行整段删除 |
+| 5 | Important | 冻结类提交后脏标记丢失；转换预览误触发 beforeunload | 收尾统一刷新脏标记；转换预览建立保存基线并在 beforeunload 排除 |
+| 6 | Important | fallback 文档预览双击会编辑错块 | 要求 `block.element === el`，否则只滚不编 |
+| 7 | Important | 冻结往返后 `lineMappings` 漂移 | 记录 `editFreezeEver`，一旦冻结过，结束编辑整篇重建 |
+| 8 | Important | `renderMarkdown` 重入导致源码面板停留在旧文档 | 抽 `discardEditSession()`，整篇渲染只丢弃会话不反向渲染 |
+| 9 | Minor | 切换块时旧编辑器 blur 关掉新编辑器 | `onDone` 校验 editor 身份 |
+| 10 | Minor | 编辑代码块后复制按钮消失 | `addCopyCodeButtons` 处理 root 自身 |
+
+验证：`node --test` 12/12；浏览器实测覆盖上述 1–10 条场景（提交终值、拆分后撤销、清空删除、fallback 双击、复制按钮、切换块、冻结往返映射）。
