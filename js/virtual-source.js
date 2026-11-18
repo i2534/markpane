@@ -3,6 +3,10 @@ import { escapeHtml } from './utils.js';
 
 /**
  * 源码面板虚拟列表：只渲染可视区域附近的行
+ *
+ * 片段编辑：`setEditRange()` 让某一块所在的行位置空出来（保留占位，避免后续行错位），
+ * 并在同一坐标空间里放一个绝对定位的编辑器容器（`.source-inline-editor`）。
+ * 容器是 `#sourceCode` 的直接子节点，`paint()` 重绘行不会影响它。
  */
 export function createVirtualSource({ sourceBody, sourceCode, sourceEmpty }) {
   const LH = CONFIG.SOURCE_LINE_HEIGHT;
@@ -14,6 +18,8 @@ export function createVirtualSource({ sourceBody, sourceCode, sourceEmpty }) {
   let windowEl = null;
   let scrollBound = false;
   let raf = 0;
+  let editRange = null;   // { lineStart, visualLines }
+  let editorHost = null;
 
   function ensureDom() {
     if (windowEl) return;
@@ -22,6 +28,27 @@ export function createVirtualSource({ sourceBody, sourceCode, sourceEmpty }) {
     windowEl = document.createElement('div');
     windowEl.className = 'source-virtual-window';
     sourceCode.appendChild(windowEl);
+  }
+
+  function ensureEditorHost() {
+    if (!editorHost) {
+      editorHost = document.createElement('div');
+      editorHost.className = 'source-inline-editor';
+      sourceCode.appendChild(editorHost);
+    }
+    return editorHost;
+  }
+
+  function layoutEditorHost() {
+    if (!editorHost || !editRange) return;
+    editorHost.style.top = `${(editRange.lineStart - 1) * LH}px`;
+    editorHost.style.height = `${Math.max(1, editRange.visualLines) * LH}px`;
+  }
+
+  function isHiddenLine(num) {
+    return Boolean(editRange)
+      && num >= editRange.lineStart
+      && num < editRange.lineStart + editRange.visualLines;
   }
 
   function totalHeight() {
@@ -42,6 +69,10 @@ export function createVirtualSource({ sourceBody, sourceCode, sourceEmpty }) {
     let html = '';
     for (let i = start; i < end; i++) {
       const num = i + 1;
+      if (isHiddenLine(num)) {
+        html += `<div class="source-line-spacer" style="height:${LH}px"></div>`;
+        continue;
+      }
       const cls = [
         'source-line',
         num === activeLine ? 'active' : '',
@@ -109,6 +140,36 @@ export function createVirtualSource({ sourceBody, sourceCode, sourceEmpty }) {
     },
     refresh() {
       schedulePaint();
+    },
+    /**
+     * 把某块所在的行空出来，并返回编辑器容器。
+     * @param {{lineStart: number, visualLines: number}} range
+     * @returns {HTMLElement}
+     */
+    setEditRange({ lineStart, visualLines }) {
+      editRange = { lineStart: Math.max(1, lineStart), visualLines: Math.max(1, visualLines) };
+      ensureEditorHost();
+      layoutEditorHost();
+      paint();
+      return editorHost;
+    },
+    /** 编辑器高度变化时更新占位行数 */
+    updateEditRange({ visualLines }) {
+      if (!editRange) return;
+      editRange.visualLines = Math.max(1, visualLines);
+      layoutEditorHost();
+      paint();
+    },
+    clearEditRange() {
+      editRange = null;
+      if (editorHost) {
+        editorHost.remove();
+        editorHost = null;
+      }
+      paint();
+    },
+    getEditorHost() {
+      return editorHost;
     },
   };
 }

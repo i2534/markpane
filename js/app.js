@@ -13,6 +13,9 @@ import { createSyncScrollController } from './sync-scroll.js';
 import { isFsSupported, openFileFromPicker, createFileWatcher, saveFileHandle } from './file-system.js';
 import { convertToMarkdown, warmUpAnyDoc, isAnyDocEngineReady } from './anydoc-loader.js';
 import { registerServiceWorker, initFileHandling } from './pwa.js';
+import { buildBlocks, blockAtLine, replaceBlock, countRenderableTokens } from './blocks.js';
+import { openInlineEdit } from './inline-edit.js';
+import { detectBom, detectEol, encodeForWrite, saveToHandle } from './save.js';
 
 const state = {
   rawText: '',
@@ -32,6 +35,19 @@ const state = {
   renderScrollTop: 0,
   isConvertedPreview: false, // 当前是 AnyDoc 转换出的只读预览
   progressActive: false,     // 状态栏进行中（转换/读取）标记
+  blocks: [],                // 源码块索引（{type,start,end,lineStart,lineEnd,editable}）
+  statsLines: 0,
+  statsChars: 0,
+  editBlock: null,           // 正在编辑的块
+  editOriginal: '',          // 进入编辑时的块原文（Esc 还原用）
+  editFreeze: null,          // { pendingText } 预览冻结中
+  editValue: '',             // 编辑框当前值
+  undoStack: [],             // 块级撤销栈（{start, oldText, newText}）
+  currentFileHandle: null,
+  savedText: '',
+  fileEol: '\n',
+  fileBom: false,
+  lastStamp: '',
 };
 
 const RELOAD_DEBOUNCE_MS = 500;
@@ -356,16 +372,30 @@ function loadFile(file, opts = {}) {
     return;
   }
   setStatus('正在读取文件...', 'info');
-  document.title = `${file.name} - Markdown 渲染器`;
-  const reader = new FileReader();
-  reader.onload = async (e) => {
-    await renderMarkdown(e.target.result, file.name);
-    if (opts.handle) {
-      setupFileWatcher({ file, handle: opts.handle });
+  // 只写文件名：PWA 窗口标题由 Chromium 自动补成「Markdown 渲染器 - <页面标题>」，
+  // 页面里再拼一次应用名就会重复（见 WebAppBrowserController::GetTitle）。
+  document.title = file.name;
+  (async () => {
+    try {
+      // 用 arrayBuffer 读，才能在归一化之前采集 BOM 与换行符
+      const buffer = await file.arrayBuffer();
+      state.fileBom = detectBom(new Uint8Array(buffer));
+      const decoded = new TextDecoder('utf-8').decode(buffer);
+      state.fileEol = detectEol(decoded);
+      await renderMarkdown(decoded, file.name);
+      state.savedText = state.rawText;
+      state.currentFileHandle = opts.handle || null;
+      state.undoStack = [];
+      state.lastStamp = `${file.lastModified}:${file.size}`;
+      updateDirtyIndicator();
+      if (opts.handle) {
+        setupFileWatcher({ file, handle: opts.handle });
+      }
+    } catch (err) {
+      console.error('读取文件失败:', err);
+      setStatus('文件读取失败', 'error');
     }
-  };
-  reader.onerror = () => setStatus('文件读取失败', 'error');
-  reader.readAsText(file, 'UTF-8');
+  })();
 }
 
 /**
@@ -379,7 +409,7 @@ function loadFile(file, opts = {}) {
  */
 async function loadNonMarkdownFile(file, handle, opts = {}) {
   setProgress(true, '正在读取文件...');
-  document.title = `${file.name} - Markdown 渲染器`;
+  document.title = file.name;
   state.isConvertedPreview = true;
   let phaseTimer = null;
   try {
@@ -434,6 +464,16 @@ function setupFileWatcher({ file, handle }) {
     handle,
     getFile: () => handle.getFile(),
     onChange: (newFile) => {
+      // 自己刚保存的那次写入会被监听器当成"外部改动"，用指纹忽略
+      const stamp = `${newFile.lastModified}:${newFile.size}`;
+      if (stamp === state.lastStamp) return;
+      if (state.rawText !== state.savedText) {
+        const keepMine = window.confirm('文件已被外部修改。\n确定：保留我的改动（保存时覆盖）\n取消：重新加载磁盘内容（丢弃我的改动）');
+        if (keepMine) {
+          setStatus('文件已被外部修改，保存时会覆盖', 'warning');
+          return;
+        }
+      }
       // 与手动打开共享防抖：合并编辑器的连续保存
       // 转换预览（PDF/Office）走重新转换，普通文本走重新渲染
       if (state.isConvertedPreview) {
@@ -463,12 +503,297 @@ function restoreScrollPosition(behavior = 'auto') {
   }
 }
 
+/* ==================== 片段就地编辑 ==================== */
+
+const PREVIEW_DEBOUNCE_MS = 200;
+let inlineEditor = null;
+let blockPreviewTimer = null;
+
+function countCharsOf(text) {
+  return String(text).replace(/\s+/g, '').length;
+}
+
+/** 判断这次编辑是否需要暂停实时预览 */
+function freezeReason(block, raw) {
+  if (!block || !block.element) return 'fallback';
+  if (countRenderableTokens(raw) !== 1) return 'split';
+  const fences = (raw.match(/^\s{0,3}(```|~~~)/gm) || []).length;
+  if (fences % 2 === 1) return 'fence';
+  if (fences > 0 && block.type !== 'code') return 'fence';
+  if (/^\s{0,3}<(div|details|section|table|figure|pre|script|style|iframe)\b/im.test(raw)) return 'html';
+  if (/\]\[|\[\^/.test(raw)) return 'ref';
+  if (/^\s{0,3}```mermaid/m.test(raw)) return 'mermaid';
+  return null;
+}
+
+function updateStatsIncremental(oldText, newText) {
+  const lineDelta = String(newText).split('\n').length - String(oldText).split('\n').length;
+  state.statsLines += lineDelta;
+  state.statsChars += countCharsOf(newText) - countCharsOf(oldText);
+  DOM.statsInfo.textContent = `${state.statsLines} 行 · ${state.statsChars} 字符`;
+}
+
+function downloadCopy() {
+  const text = encodeForWrite(state.rawText, { eol: state.fileEol, bom: state.fileBom });
+  const blob = new Blob([text], { type: 'text/markdown;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = state.currentFileName || 'untitled.md';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  state.savedText = state.rawText;
+  updateDirtyIndicator();
+  setStatus('已下载副本（当前文件没有写入权限）', 'warning');
+}
+
+async function saveCurrentFile() {
+  if (!state.currentFileName) return;
+  if (state.isConvertedPreview) {
+    setStatus('转换预览为只读，不能保存', 'info');
+    return;
+  }
+  const handle = state.currentFileHandle;
+  if (!handle) {
+    downloadCopy();
+    return;
+  }
+  if (state.rawText === state.savedText) {
+    setStatus('没有需要保存的改动', 'info');
+    return;
+  }
+  try {
+    const perm = await handle.queryPermission({ mode: 'readwrite' });
+    if (perm !== 'granted') {
+      const req = await handle.requestPermission({ mode: 'readwrite' });
+      if (req !== 'granted') {
+        setStatus('没有写入权限，已改为下载副本', 'warning');
+        downloadCopy();
+        return;
+      }
+    }
+    const { size, lastModified } = await saveToHandle(handle, state.rawText, {
+      eol: state.fileEol,
+      bom: state.fileBom,
+    });
+    state.lastStamp = `${lastModified}:${size}`;
+    state.savedText = state.rawText;
+    updateDirtyIndicator();
+    setStatus(`已保存 · ${new Date().toLocaleTimeString('zh-CN')}`, 'success');
+  } catch (err) {
+    console.error('保存失败:', err);
+    setStatus('保存失败: ' + (err?.message || '未知错误'), 'error');
+  }
+}
+
+/** 标题与文件名旁的未保存标记 */
+function updateDirtyIndicator() {
+  const dirty = Boolean(state.currentFileName) && state.rawText !== state.savedText;
+  const base = state.currentFileName || '';
+  document.title = dirty ? `● ${base}` : base;
+  DOM.fileName.textContent = base + (state.isConvertedPreview ? '（转换预览）' : '') + (dirty ? ' ●' : '');
+}
+
+/** 只重渲染被编辑的那一个块 */
+function renderBlockOnly(block, raw, oldLineStart, oldLineEnd) {
+  const el = block.element;
+  if (!el) return false;
+
+  let clean;
+  try {
+    const html = marked.parse(raw);
+    clean = DOMPurify.sanitize(html, { ADD_ATTR: ['target'], ADD_TAGS: ['details', 'summary'] });
+  } catch (e) {
+    console.warn('单块渲染失败', e);
+    return false;
+  }
+
+  const tpl = document.createElement('template');
+  tpl.innerHTML = clean;
+  const nodes = Array.from(tpl.content.children);
+  if (nodes.length !== 1) return false;
+
+  const next = nodes[0];
+  const elIdx = Number(el.dataset.elIdx);
+  el.replaceWith(next);
+
+  next.classList.add('render-element');
+  if (Number.isFinite(elIdx)) next.dataset.elIdx = String(elIdx);
+  next.dataset.sourceLine = String(block.lineStart);
+  next.dataset.sourceEndLine = String(block.lineEnd);
+  block.element = next;
+
+  const lineDelta = (block.lineEnd - block.lineStart) - (oldLineEnd - oldLineStart);
+  for (const m of state.lineMappings) {
+    if (m.elIdx > elIdx) {
+      m.sourceLine += lineDelta;
+      m.sourceEndLine += lineDelta;
+    } else if (m.elIdx === elIdx) {
+      m.el = next;
+      m.sourceLine = block.lineStart;
+      m.sourceEndLine = block.lineEnd;
+    }
+  }
+
+  if (libReady.hljs) {
+    next.querySelectorAll('pre code').forEach((code) => {
+      const lang = Array.from(code.classList).find((c) => c.startsWith('language-'))?.replace('language-', '');
+      if (lang && hljs.getLanguage(lang)) {
+        try { hljs.highlightElement(code); } catch (_) { /* ignore */ }
+      }
+    });
+  }
+  renderKaTeX(next);
+  addCopyCodeButtons(next);
+  setupImageLightbox(next);
+  generateToc();
+  return true;
+}
+
+/** 编辑框内容变化（防抖） */
+function scheduleBlockPreview(block, value) {
+  state.editValue = value;
+  if (blockPreviewTimer) clearTimeout(blockPreviewTimer);
+  blockPreviewTimer = setTimeout(() => {
+    blockPreviewTimer = null;
+    applyBlockText(block, value);
+  }, PREVIEW_DEBOUNCE_MS);
+}
+
+function applyBlockText(block, newText) {
+  const index = state.blocks.indexOf(block);
+  if (index < 0) return;
+
+  const oldBlock = state.blocks[index];
+  const oldText = state.rawText.slice(oldBlock.start, oldBlock.end);
+  const oldLineStart = oldBlock.lineStart;
+  const oldLineEnd = oldBlock.lineEnd;
+
+  const { text, blocks } = replaceBlock(state.rawText, state.blocks, index, newText);
+  state.rawText = text;
+  state.blocks = blocks;
+  const block2 = state.blocks[index];
+  state.editBlock = block2;
+
+  updateStatsIncremental(oldText, state.rawText.slice(block2.start, block2.end));
+
+  const reason = freezeReason(block2, newText);
+  if (reason) {
+    if (!state.editFreeze) setStatus('预览已暂停，结束编辑后更新', 'info');
+    state.editFreeze = { pendingText: newText, reason };
+    return;
+  }
+  state.editFreeze = null;
+  if (!renderBlockOnly(block2, newText, oldLineStart, oldLineEnd)) {
+    state.editFreeze = { pendingText: newText, reason: 'render-failed' };
+    setStatus('预览已暂停，结束编辑后更新', 'info');
+  }
+}
+
+function enterBlockEdit(block) {
+  if (!block || !block.editable) return false;
+  if (state.isConvertedPreview) {
+    setStatus('转换预览为只读，不能编辑', 'info');
+    return false;
+  }
+  if (state.editBlock) finishBlockEdit({ cancelled: false });
+
+  const raw = state.rawText.slice(block.start, block.end);
+  const visualLines = Math.max(3, block.lineEnd - block.lineStart + 1);
+  const host = virtualSource.setEditRange({ lineStart: block.lineStart, visualLines });
+
+  state.editBlock = block;
+  state.editOriginal = raw;
+  state.editValue = raw;
+  state.editFreeze = null;
+
+  inlineEditor = openInlineEdit({
+    host,
+    startLine: block.lineStart,
+    value: raw,
+    onChange: (value) => scheduleBlockPreview(block, value),
+    onResize: (lines) => virtualSource.updateEditRange({ visualLines: lines }),
+    onDone: (result) => finishBlockEdit(result),
+  });
+  return true;
+}
+
+function finishBlockEdit({ cancelled = false, value } = {}) {
+  const block = state.editBlock;
+  if (!block) return;
+  if (blockPreviewTimer) {
+    clearTimeout(blockPreviewTimer);
+    blockPreviewTimer = null;
+  }
+  const index = state.blocks.indexOf(block);
+  const editedText = typeof value === 'string' ? value : (inlineEditor ? inlineEditor.getValue() : state.editOriginal);
+  const froze = Boolean(state.editFreeze);
+
+  state.editBlock = null;
+  state.editFreeze = null;
+  inlineEditor = null;
+  virtualSource.clearEditRange();
+
+  if (cancelled && index >= 0) {
+    const { text, blocks } = replaceBlock(state.rawText, state.blocks, index, state.editOriginal);
+    state.rawText = text;
+    state.blocks = blocks;
+  }
+
+  if (index >= 0 && !cancelled) {
+    state.undoStack.push({ start: block.start, oldText: state.editOriginal, newText: editedText });
+    if (state.undoStack.length > 20) state.undoStack.shift();
+  }
+
+  virtualSource.setLines(state.rawText);
+  const anchor = state.blocks[index] || block;
+  DOM.sourceBody.scrollTop = Math.max(0, (anchor.lineStart - 1) * CONFIG.SOURCE_LINE_HEIGHT - 40);
+  virtualSource.refresh();
+
+  if (froze || cancelled) {
+    renderMarkdown(state.rawText, state.currentFileName, { restoreScroll: true });
+  } else {
+    updateDirtyIndicator();
+  }
+}
+
+function undoBlockEdit() {
+  const entry = state.undoStack.pop();
+  if (!entry) {
+    setStatus('没有可撤销的编辑', 'info');
+    return;
+  }
+  const index = state.blocks.findIndex((b) => b.start === entry.start);
+  if (index < 0) {
+    setStatus('撤销失败：原始位置已变化', 'warning');
+    return;
+  }
+  const block = state.blocks[index];
+  const oldLineStart = block.lineStart;
+  const oldLineEnd = block.lineEnd;
+  const oldText = state.rawText.slice(block.start, block.end);
+
+  const { text, blocks } = replaceBlock(state.rawText, state.blocks, index, entry.oldText);
+  state.rawText = text;
+  state.blocks = blocks;
+  const block2 = state.blocks[index];
+  updateStatsIncremental(oldText, state.rawText.slice(block2.start, block2.end));
+
+  const ok = renderBlockOnly(block2, entry.oldText, oldLineStart, oldLineEnd);
+  if (!ok) renderMarkdown(state.rawText, state.currentFileName, { restoreScroll: true });
+  virtualSource.setLines(state.rawText);
+  updateDirtyIndicator();
+  setStatus('已撤销上一次块编辑', 'info');
+}
+
 const reloadFileDebounced = debounce(async (file) => {
   if (!file) return;
   // 保留当前阅读位置，自动重载不打断阅读
   state.sourceScrollTop = DOM.sourceBody.scrollTop;
   state.renderScrollTop = DOM.renderBody.scrollTop;
-  if (state.currentFileName) document.title = `${state.currentFileName} - Markdown 渲染器`;
+  if (state.currentFileName) document.title = state.currentFileName;
   setStatus('文件已变更，正在自动重载...', 'info', { persist: true });
   const reader = new FileReader();
   reader.onload = (e) => {
@@ -486,10 +811,10 @@ const reloadConvertedDebounced = debounce(async (file, handle) => {
   await loadNonMarkdownFile(file, handle, { restoreScroll: true });
 }, RELOAD_DEBOUNCE_MS);
 
-function renderKaTeX() {
+function renderKaTeX(root = DOM.content) {
   if (!libReady.katex) return;
   try {
-    renderMathInElement(DOM.content, {
+    renderMathInElement(root, {
       delimiters: [
         { left: '$$', right: '$$', display: true },
         { left: '$', right: '$', display: false },
@@ -787,8 +1112,8 @@ function generateToc() {
   DOM.tocItems.innerHTML = html;
 }
 
-function addCopyCodeButtons() {
-  DOM.content.querySelectorAll('pre').forEach((pre) => {
+function addCopyCodeButtons(root = DOM.content) {
+  root.querySelectorAll('pre').forEach((pre) => {
     if (pre.querySelector('.copy-code-btn')) return;
     // 报错块自带“复制图块源码”按钮，避免再注入一个复制不到内容的按钮
     if (pre.classList.contains('mermaid-error-block')) return;
@@ -847,8 +1172,8 @@ function closeAboutPanel() {
   if (DOM.aboutPanel.contains(document.activeElement)) DOM.aboutBtn.focus();
 }
 
-function setupImageLightbox() {
-  DOM.content.querySelectorAll('img').forEach((img) => {
+function setupImageLightbox(root = DOM.content) {
+  root.querySelectorAll('img').forEach((img) => {
     // 暗色主题：包一层容器用于定位悬停工具条，避免重复包裹
     let wrap = img.closest('.img-wrap');
     if (!wrap) {
@@ -1055,6 +1380,21 @@ async function renderMarkdown(text, name, opts = {}) {
 
     virtualSource.setLines(text);
     markRenderElements();
+    state.blocks = buildBlocks(state.rawText);
+    // 只有"块数 == 元素数，且行号一一对上"时才建立块↔元素绑定；
+    // 否则（fallback 行号启发式）不绑定，编辑走"预览冻结"分支。
+    if (state.blocks.length > 0 && state.blocks.length === state.lineMappings.length) {
+      let aligned = true;
+      for (let i = 0; i < state.blocks.length; i += 1) {
+        if (state.lineMappings[i].sourceLine !== state.blocks[i].lineStart) {
+          aligned = false;
+          break;
+        }
+      }
+      if (aligned) {
+        state.blocks.forEach((b, i) => { b.element = state.lineMappings[i].el; });
+      }
+    }
     generateToc();
     addCopyCodeButtons();
     setupImageLightbox();
@@ -1062,6 +1402,8 @@ async function renderMarkdown(text, name, opts = {}) {
 
     const lineCount = text.split('\n').length;
     const chars = text.replace(/\s+/g, '').length;
+    state.statsLines = lineCount;
+    state.statsChars = chars;
     DOM.statsInfo.textContent = `${lineCount} 行 · ${chars} 字符`;
 
     if (opts.restoreScroll) {
@@ -1287,6 +1629,23 @@ function bindEvents() {
     }
   });
 
+  DOM.content.addEventListener('dblclick', (e) => {
+    if (e.target.closest('a, img')) return;
+    const el = e.target.closest('.render-element');
+    if (!el) return;
+    const idx = Number(el.dataset.elIdx);
+    const block = state.blocks[idx];
+    if (!block || !block.editable) return;
+    const narrow = window.innerWidth <= CONFIG.NARROW_MAX_WIDTH;
+    if (state.layout !== 'split' && state.layout !== 'source') {
+      setLayout(narrow ? 'source' : 'split', { persist: false });
+    } else if (narrow && state.layout !== 'source') {
+      setLayout('source', { persist: false });
+    }
+    syncCtl.withSyncDisabled(() => virtualSource.scrollToLine(block.lineStart));
+    enterBlockEdit(block);
+  });
+
   const onSourceLine = (e) => {
     const lineDiv = e.target.closest('.source-line');
     if (!lineDiv) return;
@@ -1295,7 +1654,18 @@ function bindEvents() {
     if (mapping) syncCtl.withSyncDisabled(() => scrollRenderToMapping(mapping, lineNum));
   };
   DOM.sourceCode.addEventListener('click', onSourceLine);
-  DOM.sourceCode.addEventListener('dblclick', onSourceLine);
+  DOM.sourceCode.addEventListener('dblclick', (e) => {
+    const lineDiv = e.target.closest('.source-line');
+    if (!lineDiv) return;
+    const lineNum = parseInt(lineDiv.dataset.line, 10);
+    const block = blockAtLine(state.blocks, lineNum);
+    if (block && block.editable && !state.isConvertedPreview) {
+      e.preventDefault();
+      enterBlockEdit(block);
+      return;
+    }
+    onSourceLine(e);
+  });
 
   document.addEventListener('click', (e) => {
     if (e.target.classList.contains('toc-item')) {
@@ -1426,14 +1796,28 @@ function bindEvents() {
         e.preventDefault();
         DOM.syncScrollBtn.click();
       }
-      if (e.key === 's') {
+      if (e.key.toLowerCase() === 'z' && !e.shiftKey) {
+        if (state.editBlock) return; // 编辑态内保持原生文本撤销
         e.preventDefault();
-        exportHTML();
+        undoBlockEdit();
+        return;
+      }
+      if (e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        if (e.shiftKey) exportHTML();
+        else saveCurrentFile();
       }
       if (e.key === '\\' || e.key === '|') {
         e.preventDefault();
         DOM.layoutBtn.click();
       }
+    }
+  });
+
+  window.addEventListener('beforeunload', (e) => {
+    if (state.currentFileName && state.rawText !== state.savedText) {
+      e.preventDefault();
+      e.returnValue = '';
     }
   });
 
