@@ -42,6 +42,8 @@ const state = {
   editBlock: null,           // 正在编辑的块
   editOriginal: '',          // 进入编辑时的块原文（Esc 还原用）
   editFreeze: null,          // { pendingText } 预览冻结中
+  editFreezeEver: false,     // 本次编辑是否发生过冻结（结束时需整篇重建）
+  editSnapshot: '',          // 进入编辑时的整篇原文（取消/undo 用）
   editValue: '',             // 编辑框当前值
   undoStack: [],             // 块级撤销栈（{start, oldText, newText}）
   currentFileHandle: null,
@@ -412,6 +414,7 @@ async function loadNonMarkdownFile(file, handle, opts = {}) {
   setProgress(true, '正在读取文件...');
   document.title = file.name;
   state.isConvertedPreview = true;
+  state.savedText = '';
   let phaseTimer = null;
   try {
     const startTs = Date.now();
@@ -686,12 +689,34 @@ function applyBlockText(newText) {
   if (reason) {
     if (!state.editFreeze) setStatus('预览已暂停，结束编辑后更新', 'info');
     state.editFreeze = { pendingText: newText, reason };
+    state.editFreezeEver = true;
     return;
   }
   state.editFreeze = null;
   if (!renderBlockOnly(block2, newText, oldLineStart, oldLineEnd)) {
     state.editFreeze = { pendingText: newText, reason: 'render-failed' };
+    state.editFreezeEver = true;
     setStatus('预览已暂停，结束编辑后更新', 'info');
+  }
+}
+
+function discardEditSession() {
+  if (blockPreviewTimer) {
+    clearTimeout(blockPreviewTimer);
+    blockPreviewTimer = null;
+  }
+  state.editBlock = null;
+  state.editFreeze = null;
+  inlineEditor = null;
+  virtualSource.clearEditRange();
+}
+
+function pushUndoSnapshot(text) {
+  state.undoStack.push(text);
+  while (state.undoStack.length > 20) state.undoStack.shift();
+  let total = state.undoStack.reduce((n, t) => n + t.length, 0);
+  while (state.undoStack.length > 1 && total > 8 * 1024 * 1024) {
+    total -= state.undoStack.shift().length;
   }
 }
 
@@ -710,56 +735,89 @@ function enterBlockEdit(block) {
   state.editBlock = block;
   state.editOriginal = raw;
   state.editValue = raw;
+  state.editSnapshot = state.rawText;
   state.editFreeze = null;
+  state.editFreezeEver = false;
 
-  inlineEditor = openInlineEdit({
+  const editor = openInlineEdit({
     host,
     startLine: block.lineStart,
     value: raw,
     onChange: (value) => scheduleBlockPreview(value),
     onResize: (lines) => virtualSource.updateEditRange({ visualLines: lines }),
-    onDone: (result) => finishBlockEdit(result),
+    onDone: (result) => {
+      if (inlineEditor === editor) finishBlockEdit(result);
+    },
   });
+  inlineEditor = editor;
   return true;
 }
 
 function finishBlockEdit({ cancelled = false, value } = {}) {
   const block = state.editBlock;
   if (!block) return;
+  const index = state.blocks.indexOf(block);
+  const finalValue = typeof value === 'string'
+    ? value
+    : (inlineEditor ? inlineEditor.getValue() : state.editOriginal);
+  const wasFrozen = state.editFreezeEver || Boolean(state.editFreeze);
+  const snapshot = state.editSnapshot;
+
   if (blockPreviewTimer) {
     clearTimeout(blockPreviewTimer);
     blockPreviewTimer = null;
   }
-  const index = state.blocks.indexOf(block);
-  const editedText = typeof value === 'string' ? value : (inlineEditor ? inlineEditor.getValue() : state.editOriginal);
-  const froze = Boolean(state.editFreeze);
 
-  state.editBlock = null;
-  state.editFreeze = null;
-  inlineEditor = null;
-  virtualSource.clearEditRange();
-
-  if (cancelled && index >= 0) {
-    const { text, blocks } = replaceBlock(state.rawText, state.blocks, index, state.editOriginal);
-    state.rawText = text;
-    state.blocks = blocks;
+  // 取消：整篇回到进入编辑前的快照
+  if (cancelled) {
+    discardEditSession();
+    state.rawText = snapshot;
+    renderMarkdown(state.rawText, state.currentFileName, { restoreScroll: true });
+    updateDirtyIndicator();
+    return;
   }
 
-  if (index >= 0 && !cancelled) {
-    state.undoStack.push({ start: block.start, oldText: state.editOriginal, newText: editedText });
-    if (state.undoStack.length > 20) state.undoStack.shift();
+  // 清空块：确认后连同后面的分隔空行一起删掉
+  if (!String(finalValue).trim()) {
+    if (!window.confirm('删除这个块？')) {
+      discardEditSession();
+      state.rawText = snapshot;
+      renderMarkdown(state.rawText, state.currentFileName, { restoreScroll: true });
+      updateDirtyIndicator();
+      return;
+    }
+    const nextStart = index >= 0 && state.blocks[index + 1]
+      ? state.blocks[index + 1].start
+      : state.rawText.length;
+    pushUndoSnapshot(snapshot);
+    discardEditSession();
+    state.rawText = state.rawText.slice(0, block.start) + state.rawText.slice(nextStart);
+    renderMarkdown(state.rawText, state.currentFileName, { restoreScroll: true });
+    updateDirtyIndicator();
+    return;
   }
 
+  // 结束动作可能落在防抖窗口内：先把最终值应用掉，避免丢最后一次输入
+  if (index >= 0) {
+    const current = state.rawText.slice(state.blocks[index].start, state.blocks[index].end);
+    if (finalValue !== current) {
+      state.editBlock = state.blocks[index];
+      applyBlockText(finalValue);
+    }
+  }
+
+  pushUndoSnapshot(snapshot);
+  const anchorIndex = state.blocks.findIndex((b) => b.start === block.start);
+  discardEditSession();
   virtualSource.setLines(state.rawText);
-  const anchor = state.blocks[index] || block;
+  const anchor = state.blocks[anchorIndex >= 0 ? anchorIndex : 0] || block;
   DOM.sourceBody.scrollTop = Math.max(0, (anchor.lineStart - 1) * CONFIG.SOURCE_LINE_HEIGHT - 40);
   virtualSource.refresh();
 
-  if (froze || cancelled) {
+  if (wasFrozen) {
     renderMarkdown(state.rawText, state.currentFileName, { restoreScroll: true });
-  } else {
-    updateDirtyIndicator();
   }
+  updateDirtyIndicator();
 }
 
 /** 按需构建块索引，并在对齐成立时绑定预览元素 */
@@ -783,30 +841,13 @@ function ensureBlocks() {
 }
 
 function undoBlockEdit() {
-  const entry = state.undoStack.pop();
-  if (!entry) {
+  if (!state.undoStack.length) {
     setStatus('没有可撤销的编辑', 'info');
     return;
   }
-  const index = state.blocks.findIndex((b) => b.start === entry.start);
-  if (index < 0) {
-    setStatus('撤销失败：原始位置已变化', 'warning');
-    return;
-  }
-  const block = state.blocks[index];
-  const oldLineStart = block.lineStart;
-  const oldLineEnd = block.lineEnd;
-  const oldText = state.rawText.slice(block.start, block.end);
-
-  const { text, blocks } = replaceBlock(state.rawText, state.blocks, index, entry.oldText);
-  state.rawText = text;
-  state.blocks = blocks;
-  const block2 = state.blocks[index];
-  updateStatsIncremental(oldText, state.rawText.slice(block2.start, block2.end));
-
-  const ok = renderBlockOnly(block2, entry.oldText, oldLineStart, oldLineEnd);
-  if (!ok) renderMarkdown(state.rawText, state.currentFileName, { restoreScroll: true });
-  virtualSource.setLines(state.rawText);
+  const snapshot = state.undoStack.pop();
+  state.rawText = snapshot;
+  renderMarkdown(state.rawText, state.currentFileName, { restoreScroll: true });
   updateDirtyIndicator();
   setStatus('已撤销上一次块编辑', 'info');
 }
@@ -816,14 +857,22 @@ const reloadFileDebounced = debounce(async (file) => {
   // 保留当前阅读位置，自动重载不打断阅读
   state.sourceScrollTop = DOM.sourceBody.scrollTop;
   state.renderScrollTop = DOM.renderBody.scrollTop;
-  if (state.currentFileName) document.title = state.currentFileName;
   setStatus('文件已变更，正在自动重载...', 'info', { persist: true });
-  const reader = new FileReader();
-  reader.onload = (e) => {
-    renderMarkdown(e.target.result, file.name, { restoreScroll: true });
-  };
-  reader.onerror = () => setStatus('自动重载失败: 文件读取失败', 'error');
-  reader.readAsText(file, 'UTF-8');
+  try {
+    // 与 loadFile 一致：用 arrayBuffer 采集 BOM/EOL，并重置保存基线
+    const buffer = await file.arrayBuffer();
+    state.fileBom = detectBom(new Uint8Array(buffer));
+    const decoded = new TextDecoder('utf-8').decode(buffer);
+    state.fileEol = detectEol(decoded);
+    await renderMarkdown(decoded, file.name, { restoreScroll: true });
+    state.savedText = state.rawText;
+    state.lastStamp = `${file.lastModified}:${file.size}`;
+    state.undoStack = [];
+    updateDirtyIndicator();
+  } catch (err) {
+    console.error('自动重载失败:', err);
+    setStatus('自动重载失败: 文件读取失败', 'error');
+  }
 }, RELOAD_DEBOUNCE_MS);
 
 const reloadConvertedDebounced = debounce(async (file, handle) => {
@@ -1136,7 +1185,8 @@ function generateToc() {
 }
 
 function addCopyCodeButtons(root = DOM.content) {
-  root.querySelectorAll('pre').forEach((pre) => {
+  const pres = root.matches?.('pre') ? [root, ...root.querySelectorAll('pre')] : [...root.querySelectorAll('pre')];
+  pres.forEach((pre) => {
     if (pre.querySelector('.copy-code-btn')) return;
     // 报错块自带“复制图块源码”按钮，避免再注入一个复制不到内容的按钮
     if (pre.classList.contains('mermaid-error-block')) return;
@@ -1348,8 +1398,8 @@ function navigateSearch(forward = true) {
 }
 
 async function renderMarkdown(text, name, opts = {}) {
-  // 渲染整篇会重建源码列表：先把未结束的就地编辑会话收掉，避免留下僵尸输入框
-  if (state.editBlock) finishBlockEdit({ cancelled: true });
+  // 渲染整篇会重建源码列表：先把未结束的就地编辑会话丢弃（不触发再次渲染）
+  if (state.editBlock) discardEditSession();
   state.rawText = String(text).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   text = state.rawText;
   state.currentFileName = name || '未命名.md';
@@ -1648,7 +1698,11 @@ function bindEvents() {
     if (!el) return;
     const idx = Number(el.dataset.elIdx);
     const block = ensureBlocks()[idx];
-    if (!block || !block.editable) return;
+    // 只有块与元素确实绑定时才进入编辑；fallback 文档只滚动不编辑
+    if (!block || !block.editable || block.element !== el) {
+      if (block) syncCtl.withSyncDisabled(() => virtualSource.scrollToLine(block.lineStart));
+      return;
+    }
     const narrow = window.innerWidth <= CONFIG.NARROW_MAX_WIDTH;
     if (state.layout !== 'split' && state.layout !== 'source') {
       setLayout(narrow ? 'source' : 'split', { persist: false });
@@ -1828,6 +1882,7 @@ function bindEvents() {
   });
 
   window.addEventListener('beforeunload', (e) => {
+    if (state.isConvertedPreview) return;
     if (state.currentFileName && state.rawText !== state.savedText) {
       e.preventDefault();
       e.returnValue = '';
