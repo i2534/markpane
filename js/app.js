@@ -652,17 +652,19 @@ function renderBlockOnly(block, raw, oldLineStart, oldLineEnd) {
   return true;
 }
 
-/** 编辑框内容变化（防抖） */
-function scheduleBlockPreview(block, value) {
+/** 编辑框内容变化（防抖）。块对象会被替换，所以永远从 state.editBlock 取当前引用 */
+function scheduleBlockPreview(value) {
   state.editValue = value;
   if (blockPreviewTimer) clearTimeout(blockPreviewTimer);
   blockPreviewTimer = setTimeout(() => {
     blockPreviewTimer = null;
-    applyBlockText(block, value);
+    applyBlockText(value);
   }, PREVIEW_DEBOUNCE_MS);
 }
 
-function applyBlockText(block, newText) {
+function applyBlockText(newText) {
+  const block = state.editBlock;
+  if (!block) return;
   const index = state.blocks.indexOf(block);
   if (index < 0) return;
 
@@ -713,7 +715,7 @@ function enterBlockEdit(block) {
     host,
     startLine: block.lineStart,
     value: raw,
-    onChange: (value) => scheduleBlockPreview(block, value),
+    onChange: (value) => scheduleBlockPreview(value),
     onResize: (lines) => virtualSource.updateEditRange({ visualLines: lines }),
     onDone: (result) => finishBlockEdit(result),
   });
