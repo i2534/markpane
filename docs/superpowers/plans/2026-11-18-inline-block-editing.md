@@ -1,0 +1,381 @@
+# 片段就地编辑 Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** 让用户在双栏阅读时双击任意块，就地编辑该块的 Markdown 源码，右侧预览只更新这一个块，`Ctrl+S` 写回原文件。
+
+**Architecture:** 源码视图仍是虚拟列表，仅把当前编辑块的连续几行替换成一个绝对定位的 `textarea`；块区间由 `marked.lexer` 的 `token.raw` 精确定位（新增 `js/blocks.js` 纯函数模块）；预览更新只重新解析被编辑的块并替换对应 DOM 元素，永不整篇重渲染（兜底分支除外）。
+
+**Tech Stack:** 原生 ES module、无构建链、无新增运行时依赖；测试用 Node 24 内建 `node --test`；DOM 行为用 `chrome-devtools-mcp` 脚本化验证。
+
+**Spec:** `docs/superpowers/specs/2026-11-18-inline-block-editing-design.md`
+
+## Global Constraints
+
+- 不引入任何运行时第三方依赖，不新增构建步骤；新文件一律原生 ES module。
+- 源码视图排版固定：行高 `22px`、字号 `13px`、等宽字体；编辑用 `textarea` 必须 `wrap="off"`。
+- 同一时刻只允许一个块处于编辑态。
+- 不可编辑：`hr`、原始 HTML 块、docx/pdf 转换预览。
+- 写回文件必须保留原始 EOL（CRLF/LF）与 BOM。
+- 快捷键：`Ctrl+S` 保存、`Ctrl+Shift+S` 导出 HTML。
+- 所有提交使用中文 commit message，只做本地提交，不 push。
+
+## Review Focus
+
+- 用户在块内敲出空行（块分裂）：预览必须变成两个块，行号、目录、行数字符数同步正确。
+- 用户清空块并确认删除：文档不残留多余空行，且可 undo 找回。
+- 含 `<details>` 或未闭合 `<div>` 的文档（fallback 对齐）：仍可在源码侧编辑，预览不实时、不串行、不改错位置。
+- CRLF + BOM 文件保存：除被编辑块外，磁盘字节完全不变。
+- 中文输入法组合期间打字：预览不跳动、不吞字。
+
+---
+
+### Task 1: 块切分与偏移修正（纯逻辑）
+
+**Files:**
+- Create: `js/blocks.js`
+- Test: `tests/blocks.test.mjs`
+
+**Interfaces:**
+- Consumes: `marked.lexer`（`vendor/marked.min.js`，页面已加载全局 `marked`；Node 测试里用 `createRequire` 加载同一文件）
+- Produces:
+  - `buildBlocks(rawText) -> Block[]`，`Block = { type, start, end, lineStart, lineEnd, editable }`，区间取 `token.raw` 全长（含尾随换行），块间分隔不属于任何块
+  - `blockAtLine(blocks, line) -> Block | null`
+  - `replaceBlock(rawText, blocks, index, newText) -> { text, blocks }`（返回替换后的原文与修正后的块表；原文块尾以 `\n` 结尾则替换后补回一个 `\n`）
+  - `normalizeBlockText(text) -> string`（去掉尾部空行/换行）
+
+- [ ] **Step 1: 写失败测试**
+
+```js
+// tests/blocks.test.mjs
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { buildBlocks, blockAtLine, replaceBlock, normalizeBlockText } from '../js/blocks.js';
+
+const require = createRequire(import.meta.url);
+const { marked } = require('../vendor/marked.min.js');
+
+const DOC = '# 标题\n\n第一段。\n\n- a\n- b\n\n```js\nconst x = 1;\n```\n\n| h |\n| - |\n| v |\n';
+
+test('每个块区间恰好等于对应 token 的 raw，且再 lex 只得到一个同类型 token', () => {
+  const tokens = marked.lexer(DOC).filter(t => !['space', 'def', 'html'].includes(t.type));
+  const blocks = buildBlocks(DOC);
+  assert.equal(blocks.length, tokens.length);
+  blocks.forEach((b, i) => {
+    assert.equal(DOC.slice(b.start, b.end), tokens[i].raw);
+    const again = marked.lexer(DOC.slice(b.start, b.end)).filter(t => !['space', 'def'].includes(t.type));
+    assert.equal(again.length, 1);
+    assert.equal(again[0].type, tokens[i].type);
+  });
+});
+
+test('块类型、行号与可编辑标记', () => {
+  const blocks = buildBlocks(DOC);
+  assert.deepEqual(blocks.map(b => b.type), ['heading', 'paragraph', 'list', 'code', 'table']);
+  assert.equal(blocks[0].lineStart, 1);
+  assert.equal(blocks[3].lineStart, 8);
+  assert.equal(blocks[4].lineStart, 12);
+  assert.ok(blocks.every(b => b.editable));
+});
+
+test('hr 进块表但不可编辑（保证与预览顶层元素按下标对齐）', () => {
+  const blocks = buildBlocks('# t\n\n---\n\n尾\n');
+  assert.deepEqual(blocks.map(b => b.type), ['heading', 'hr', 'paragraph']);
+  assert.equal(blocks[1].editable, false);
+});
+
+test('blockAtLine 命中块内部任意行', () => {
+  const blocks = buildBlocks(DOC);
+  assert.equal(blockAtLine(blocks, 10).type, 'code');
+  assert.equal(blockAtLine(blocks, 99), null);
+});
+
+test('替换块后，后续块偏移与行号被修正', () => {
+  const blocks = buildBlocks(DOC);
+  const replaced = '第一段改长了一点点，多了两行\n依旧同段。';
+  const { text, blocks: next } = replaceBlock(DOC, blocks, 1, replaced);
+  assert.equal(next.length, blocks.length);
+  assert.equal(next[2].lineStart, 6);            // 原 5，段落后移 1 行
+  assert.equal(text.slice(next[2].start, next[2].end), '- a\n- b');
+  assert.equal(next[3].lineStart, 9);
+  assert.equal(next[4].lineStart, 13);
+});
+
+test('末块的尾换行不被吃掉', () => {
+  const blocks = buildBlocks('# t\n\n尾\n');
+  const { text } = replaceBlock('# t\n\n尾\n', blocks, 1, '尾改了');
+  assert.equal(text, '# t\n\n尾改了\n');
+});
+
+test('normalizeBlockText 去掉尾部空行', () => {
+  assert.equal(normalizeBlockText('abc\n\n\n'), 'abc');
+  assert.equal(normalizeBlockText('a\nb'), 'a\nb');
+});
+```
+
+- [ ] **Step 2: 跑测试确认失败**
+
+Run: `node --test tests/blocks.test.mjs`
+Expected: FAIL，报 `Cannot find module '../js/blocks.js'`
+
+- [ ] **Step 3: 实现 `js/blocks.js`**
+
+实现要点（签名已定，正文自写）：
+- 用 `marked.lexer(rawText)` 遍历 token；**跳过 `space`/`def`/`html`，保留 `hr`**（预览顶层元素集合包含 `hr`，不保留会整体错一位）；跳过的 token 用 `indexOf(token.raw, cursor)` 推进游标（照抄 `js/mapping.js` 的游标策略）。
+- 每个保留的 token 记录 `start = indexOf(token.raw, cursor)`、`end = start + token.raw.length`（含尾随换行）；行号用 `countNewlines`（`js/utils.js`）累加；`editable = token.type !== 'hr'`。
+- `replaceBlock`：`suffix = 原块文本以 '\n' 结尾 ? '\n' : ''`；`text = raw.slice(0, b.start) + normalizeBlockText(newText) + suffix + raw.slice(b.end)`；对其后块做 `delta = 新块长度 − 旧块长度` 与行号差修正。
+- Node 下取 `marked`：`const require = createRequire(import.meta.url); const { marked } = require('../vendor/marked.min.js');`；浏览器下用全局 `marked`（`globalThis.marked`）。
+- 若 `marked` 不可用或 `lexer` 抛错，返回空数组（调用方据此禁用编辑）。
+
+- [ ] **Step 4: 跑测试确认通过**
+
+Run: `node --test tests/blocks.test.mjs`
+Expected: PASS（5 tests）
+
+- [ ] **Step 5: 提交**
+
+```bash
+git add js/blocks.js tests/blocks.test.mjs
+git commit -m "feat(edit): 块切分与偏移修正（纯逻辑）"
+```
+
+---
+
+### Task 2: 源码区编辑区间与输入框
+
+**Files:**
+- Modify: `js/virtual-source.js`（`paint()` 跳过编辑区间、暴露 `setEditRange` / `clearEditRange`）
+- Create: `js/inline-edit.js`
+- Modify: `css/app.css`
+- Modify: `index.html`（如需容器）
+
+**Interfaces:**
+- Consumes: Task 1 的 `Block`
+- Produces:
+  - `virtualSource.setEditRange(block)` / `virtualSource.clearEditRange()`
+  - `openInlineEdit({ container, block, value, onInput, onDone }) -> { getValue, close, focus }`
+  - `closeInlineEdit()`
+
+- [ ] **Step 1: 写浏览器验证脚本（失败的检查）**
+
+在页面控制台执行（等价于自动化步骤）：
+
+```js
+// 期望失败：现在没有 inline edit
+document.querySelector('.source-inline-editor') === null   // → true（尚未实现）
+```
+
+- [ ] **Step 2: 运行确认当前行为**
+
+用 `chrome-devtools-mcp` 打开 `http://127.0.0.1:<port>/index.html`，拖入一个 `.md`，执行 Step 1 的表达式；另执行
+`document.querySelectorAll('.source-line').length` 记录基线（只渲染可视区，应为几十行）。
+
+- [ ] **Step 3: 实现编辑区间**
+
+- `virtual-source.js`：新增内部状态 `editRange`；`paint()` 生成行 HTML 时跳过 `[lineStart, lineEnd]` 区间；在该区间的绝对位置（`(lineStart-1) * 22`）插入/复用一个 `div.source-inline-editor` 容器，其高度 = `(lineEnd-lineStart+1) * 22`。
+- `js/inline-edit.js`：在容器内建 `textarea`（`wrap="off"`、`spellcheck=false`），样式与 `.source-line` 完全一致（`font: 13px/22px monospace`、`padding: 0 12px`、背景 `var(--source-bg)`、前景 `var(--source-text)`、无边框、`resize: none`、`white-space: pre`、`overflow: auto`）；左侧画行号 gutter（同 `.source-line-num` 宽度 44 px），随 `textarea.scrollTop` 重新编号。
+- `js/app.js`：**不要另绑监听器**——现有 `#sourceCode` 的 `dblclick` 已指向 `onSourceLine`（滚动预览）。在同一个 handler 里先判断：`blockAtLine(blocks, Number(lineDiv.dataset.line))` 命中可编辑块则进入编辑并 `preventDefault()`，否则维持原来的滚动行为。
+- 入口守卫（在 `app.js` 的入口函数里集中判断）：`state.isConvertedPreview` 为真、块类型为 `hr`、块类型为 `html`（`buildBlocks` 本就不产出 `hr`/`html`，仍要显式判断 `block == null`）时直接返回，不进入编辑。
+- `css/app.css`：新增 `.source-inline-editor`、`.source-inline-gutter` 规则，颜色走既有 CSS 变量。
+
+- [ ] **Step 4: 浏览器验证**
+
+用 `chrome-devtools-mcp` 断言：
+- `document.querySelector('.source-inline-editor').getBoundingClientRect().top` 与目标块首行 `.source-line[data-line="<lineStart>"]` 的 `top` 相差 ≤ 1 px；
+- 编辑区间内不再有 `.source-line[data-line]`；
+- 输入 10 行后 `textarea.scrollHeight` 增大而其它行位置不变。
+
+- [ ] **Step 5: 提交**
+
+```bash
+git add js/virtual-source.js js/inline-edit.js css/app.css
+git commit -m "feat(edit): 源码区支持单块就地编辑"
+```
+
+---
+
+### Task 3: 增量预览（单块重渲染）
+
+**Files:**
+- Modify: `js/app.js`（新增 `renderBlockOnly()`；输入事件接到 `openInlineEdit` 的 `onInput`）
+- Modify: `js/mapping.js`（如需暴露顶层元素定位）
+
+**Interfaces:**
+- Consumes: Task 1 的 `replaceBlock`、`buildBlocks`；Task 2 的 `openInlineEdit`
+- Produces: `renderBlockOnly({ block, index, newText }) -> { ok: boolean, reason?: string }`
+
+- [ ] **Step 1: 写纯逻辑测试（多块拆分判定）**
+
+```js
+// tests/blocks.test.mjs 追加
+test('块内出现空行时切出多个可渲染 token', async () => {
+  const { countRenderableTokens } = await import('../js/blocks.js');
+  assert.equal(countRenderableTokens('一段话'), 1);
+  assert.equal(countRenderableTokens('一段话\n\n又一段'), 2);
+  assert.equal(countRenderableTokens('```js\nx\n```'), 1);
+});
+```
+
+Run: `node --test tests/blocks.test.mjs` → FAIL（未导出）
+
+- [ ] **Step 2: 实现 `countRenderableTokens`**
+
+在 `js/blocks.js` 中实现（`marked.lexer(text)` 后过滤 `space`/`def`），跑测试至 PASS。
+
+- [ ] **Step 3: 实现 `renderBlockOnly` 并接线**
+
+- **冻结判定（先做，命中就返回）**：`block.element` 不存在（fallback 文档）、`newText` 含落单围栏（``` / ~~~）或块级 HTML 起始标签、`newText` 含 `][`（引用式链接）或 `[^`（脚注）。命中时只记 `pendingText = newText`、`setStatus('预览已暂停，结束编辑后更新', 'info')`，**不解析、不渲染、不调用 `renderMarkdown`**（它会 `setLines` 重建源码列表、销毁输入框）。
+- **写回内存原文（第一步，先于任何 DOM 操作）**：`state.rawText = replaceBlock(state.rawText, blocks, index, newText).text`，同时得到修正后的块表。
+- 取 `newText` → `marked.parse(newText)` → `DOMPurify.sanitize(...)`（与 `renderMarkdown` 同参数）。
+- **顶层 tagName 相同**才 `element.innerHTML = cleanHtml`；tagName 不同（`h1`→`h2`、`ul`→`ol`、`p`→`pre`）必须整体替换 `outerHTML`，否则会产生 `<h1><h2>…</h2></h1>` 这类非法嵌套，让 `tokenMatchesDom` 永久失配。
+- `countRenderableTokens > 1`（块被拆开）：用 `template` 解析出的 N 个顶层节点整体替换，并 `buildBlocks` 重建块表。
+- **重挂映射属性**：替换/新增的每个顶层节点写 `render-element`、`data-el-idx`、`data-source-line`（与 `markRenderElements` 的约定一致），其后元素 `elIdx` 重排，保证与 `lineMappings` 一一对应；不重挂会导致预览点击、目录跳转、导出全部错位。
+- **块级后处理**：把 `renderKaTeX()`、`addCopyCodeButtons()`、`setupImageLightbox()` 改为接受可选 `root = DOM.content`，只对本块调用；块内含 `pre code.language-mermaid` 时延后 500 ms 调 `renderMermaidBlocksIn(block.element)`（新增 scoped 版本）。hljs 只处理本块 `pre code`。
+- **行映射与统计**：其后 `lineMappings` 的 `sourceLine/sourceEndLine` 加行号差；`generateToc()` 重算目录；`DOM.statsInfo` 用**差量**更新（`行数 += 新块行数 − 旧块行数`，字符数同理），禁止对全文 `split`/`replace`（10 MB 全文统计实测 145 ms/次）。
+- **编辑期间不刷新源码虚拟列表**：增量路径不得调用 `virtualSource.setLines`。
+- 编辑结束（`onDone`）：`virtualSource.clearEditRange()` → `virtualSource.setLines(state.rawText)` → 恢复 `sourceBody.scrollTop` 到该块首行；若本次编辑曾被冻结，此时才调用整篇 `renderMarkdown`。
+- 失败或异常：冻结 + 提示，**不在编辑态内**调用 `renderMarkdown`。
+
+- [ ] **Step 4: 浏览器验证**
+
+`chrome-devtools-mcp`：
+1. 记录除目标块外所有顶层元素的 `outerHTML` 数组。
+2. 双击源码行进入编辑，输入新文本，等待 300 ms。
+3. 断言：目标块文本已更新；其它块的 `outerHTML` **逐项相等**；`#statsInfo` 行数变化符合预期。
+
+- [ ] **Step 5: 提交**
+
+```bash
+git add js/app.js js/blocks.js js/mapping.js tests/blocks.test.mjs
+git commit -m "feat(edit): 预览按块增量更新"
+```
+
+---
+
+### Task 4: 保存链路（写回 / 权限 / EOL+BOM）
+
+**Files:**
+- Create: `js/save.js`
+- Modify: `js/app.js`（`Ctrl+S`、脏状态、`beforeunload`、watcher 自写识别、`state.currentFileHandle`）
+- Test: `tests/save.test.mjs`
+
+**Interfaces:**
+- Produces:
+  - `detectEol(text) -> '\r\n' | '\n'`
+  - `detectBom(bytes) -> boolean`
+  - `encodeForWrite(normalizedText, { eol, bom }) -> string`
+  - `saveToHandle(handle, text, { eol, bom }) -> Promise<{ size, lastModified }>`
+
+- [ ] **Step 1: 写失败测试**
+
+```js
+// tests/save.test.mjs
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { detectEol, encodeForWrite } from '../js/save.js';
+
+test('detectEol 识别 CRLF 与 LF', () => {
+  assert.equal(detectEol('a\r\nb\r\n'), '\r\n');
+  assert.equal(detectEol('a\nb\n'), '\n');
+});
+
+test('encodeForWrite 还原 EOL 与 BOM', () => {
+  assert.equal(encodeForWrite('a\nb', { eol: '\r\n', bom: false }), 'a\r\nb');
+  assert.equal(encodeForWrite('a\nb', { eol: '\n', bom: true }).charCodeAt(0), 0xFEFF);
+});
+
+test('detectBom 识别 UTF-8 BOM 字节', async () => {
+  const { detectBom } = await import('../js/save.js');
+  assert.equal(detectBom(new Uint8Array([0xEF, 0xBB, 0xBF, 0x61])), true);
+  assert.equal(detectBom(new Uint8Array([0x61, 0x62])), false);
+});
+
+test('只有被编辑的块改变（模拟）', () => {
+  const original = 'a\r\n\r\nb\r\n';
+  const edited = 'a改\r\n\r\nb\r\n';
+  assert.equal(encodeForWrite(edited.replace(/\r\n/g, '\n'), { eol: '\r\n', bom: false }), edited);
+});
+```
+
+- [ ] **Step 2: 跑测试确认失败** → `node --test tests/save.test.mjs`，FAIL（模块不存在）
+
+- [ ] **Step 3: 实现 `js/save.js` 与接线**
+
+- `saveToHandle`：`queryPermission` → 必要时 `requestPermission`（在 `Ctrl+S` 手势内）→ `createWritable()` → `write(encodeForWrite(...))` → `close()` → 重新 `getFile()` 取 `size/lastModified` 返回。
+- `app.js`：`state.currentFileHandle` 在 `loadFile`/`loadNonMarkdownFile` 的 `opts.handle` 处保存；`state.savedText` 记录最近保存内容；脏 = `rawText !== savedText`。
+- **BOM/EOL 采集**：`loadFile` 改用 `file.arrayBuffer()` 读字节 → 前 3 字节为 `EF BB BF` 则记 `bom=true` → `new TextDecoder('utf-8').decode(bytes)` → 首个 `\n` 前是否有 `\r` 决定 `eol` → 归一化后交给 `renderMarkdown`。必须在 `renderMarkdown` 内部归一化之前完成，否则拿不到原始信息。
+- watcher：`onChange` 里若 `size:lastModified` 等于保存后记录值 → 忽略。
+- `app.js`：`Ctrl+S` 保存（有 handle → 写回；无 handle → `Blob` 下载 `原名.md`，`text/markdown`）；`Ctrl+Shift+S` 导出 HTML——注意 Shift+S 的 `e.key` 是 `'S'`，分支里必须用 `e.key.toLowerCase()`，否则既不会导出、又会落到浏览器原生保存。
+- `beforeunload`：脏时拦截。
+- 标题：脏时前缀 `● `。
+
+- [ ] **Step 4: 跑测试确认通过** → `node --test tests/save.test.mjs`，PASS（3 tests）
+
+- [ ] **Step 5: 手工验证写回**
+
+用 `chrome-devtools-mcp` + 系统文件选择器（需人工点一次）：选一个 CRLF 的 `.md`，改一个字，`Ctrl+S`，再用 `xxd` 断言除该处外字节未变、保存后未触发重载。
+
+- [ ] **Step 6: 提交**
+
+```bash
+git add js/save.js js/app.js tests/save.test.mjs
+git commit -m "feat(edit): 写回保存，保留原始换行与 BOM"
+```
+
+---
+
+### Task 5: 预览双击联动、Esc 还原、块级 undo、冲突与窄屏
+
+**Files:**
+- Modify: `js/app.js`、`js/inline-edit.js`、`css/app.css`
+
+**Interfaces:**
+- Consumes: Task 1–4 的全部接口
+- Produces: `enterEditFromPreview(event)`, `cancelEdit()`, `pushUndo(entry)` / `popUndo()`
+
+- [ ] **Step 1: 写失败检查（浏览器）**
+
+```js
+// 期望当前为 false
+typeof window.__markpane_test__?.cancelEdit === 'function'
+```
+
+- [ ] **Step 2: 实现**
+
+- 预览 `dblclick`：`e.target.closest('a, img')` 时忽略；否则用 `block.element` 反查块索引 → `setLayout('split')`（窄屏 `setLayout('source')`）→ 滚到 `lineStart` → 进入编辑；无 `element` 时只滚不编。
+- 结束编辑的三个入口：`Ctrl+Enter`、点击编辑框以外的地方、双击另一个块（先结束当前块）；统一走 `onDone`（保留改动）。
+- `Esc`：用进入编辑时的快照还原该块（`replaceBlock` + 重渲染），恢复光标/滚动，不标记为脏。
+- 块级 undo：每次提交前压入 `{ start, oldText, newText }`（栈 20）；非编辑态 `Ctrl+Z` 撤销栈顶（编辑态交给 textarea）。撤销时用反向替换改写 `state.rawText`、重建块表并重渲染该块（与增量路径共用同一函数，`newText = oldText`）。
+- 外部改动冲突：watcher 发现 `stamp` 变化且 `dirty` → 状态栏三选（重载 / 覆盖 / 另存），阻塞自动重载。
+- 空块删除确认：`newText.trim() === ''` 时 `confirm('删除这个块？')`，确认后连紧随的分隔空行一起删。
+
+- [ ] **Step 3: 浏览器验证**
+
+`chrome-devtools-mcp`：
+1. 双击预览段落 → 断言源码面板出现 `.source-inline-editor` 且首行 = 该块 `lineStart`。
+2. 输入后按 `Esc` → 断言该块 HTML 与编辑前一致。
+3. 修改后结束编辑，非编辑态 `Ctrl+Z` → 断言回到修改前文本。
+
+- [ ] **Step 4: 提交**
+
+```bash
+git add js/app.js js/inline-edit.js css/app.css
+git commit -m "feat(edit): 预览双击联动与撤销"
+```
+
+---
+
+### Task 6: 回归与真机验证
+
+**Files:** 无新增（仅修复回归问题）
+
+- [ ] **Step 1: 只读路径回归**：打开 ≤50 KB、1 MB 两个文件，确认滚动、搜索、目录、同步滚动、导出 HTML、主题切换与改动前一致。
+- [ ] **Step 2: 边界矩阵**：块类型全覆盖（标题/段落/列表/引用/代码/mermaid/表格/HTML/hr）、引用式链接、脚注、空块删除、`<details>` 文档（fallback）。
+- [ ] **Step 3: 真机**：Linux 桌面 Chrome（PWA 双击 `.md`）与 Windows 客户机（`vmcp`，CRLF 文件）各跑"打开→编辑→保存→外部改动→重开"。
+- [ ] **Step 4: 提交**
+
+```bash
+git add -A
+git commit -m "test(edit): 片段编辑回归与真机验证"
+```

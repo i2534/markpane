@@ -1327,6 +1327,8 @@ function navigateSearch(forward = true) {
 }
 
 async function renderMarkdown(text, name, opts = {}) {
+  // 渲染整篇会重建源码列表：先把未结束的就地编辑会话收掉，避免留下僵尸输入框
+  if (state.editBlock) finishBlockEdit({ cancelled: true });
   state.rawText = String(text).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   text = state.rawText;
   state.currentFileName = name || '未命名.md';
