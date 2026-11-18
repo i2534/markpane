@@ -35,7 +35,8 @@ const state = {
   renderScrollTop: 0,
   isConvertedPreview: false, // 当前是 AnyDoc 转换出的只读预览
   progressActive: false,     // 状态栏进行中（转换/读取）标记
-  blocks: [],                // 源码块索引（{type,start,end,lineStart,lineEnd,editable}）
+  blocks: [],                // 源码块索引（按需构建）
+  blocksStale: true,         // 需要重建块索引
   statsLines: 0,
   statsChars: 0,
   editBlock: null,           // 正在编辑的块
@@ -761,6 +762,26 @@ function finishBlockEdit({ cancelled = false, value } = {}) {
   }
 }
 
+/** 按需构建块索引，并在对齐成立时绑定预览元素 */
+function ensureBlocks() {
+  if (!state.blocksStale && state.blocks.length > 0) return state.blocks;
+  state.blocks = buildBlocks(state.rawText);
+  state.blocksStale = false;
+  if (state.blocks.length > 0 && state.blocks.length === state.lineMappings.length) {
+    let aligned = true;
+    for (let i = 0; i < state.blocks.length; i += 1) {
+      if (state.lineMappings[i].sourceLine !== state.blocks[i].lineStart) {
+        aligned = false;
+        break;
+      }
+    }
+    if (aligned) {
+      state.blocks.forEach((b, i) => { b.element = state.lineMappings[i].el; });
+    }
+  }
+  return state.blocks;
+}
+
 function undoBlockEdit() {
   const entry = state.undoStack.pop();
   if (!entry) {
@@ -1384,21 +1405,9 @@ async function renderMarkdown(text, name, opts = {}) {
 
     virtualSource.setLines(text);
     markRenderElements();
-    state.blocks = buildBlocks(state.rawText);
-    // 只有"块数 == 元素数，且行号一一对上"时才建立块↔元素绑定；
-    // 否则（fallback 行号启发式）不绑定，编辑走"预览冻结"分支。
-    if (state.blocks.length > 0 && state.blocks.length === state.lineMappings.length) {
-      let aligned = true;
-      for (let i = 0; i < state.blocks.length; i += 1) {
-        if (state.lineMappings[i].sourceLine !== state.blocks[i].lineStart) {
-          aligned = false;
-          break;
-        }
-      }
-      if (aligned) {
-        state.blocks.forEach((b, i) => { b.element = state.lineMappings[i].el; });
-      }
-    }
+    // 块索引按需构建（首次进入编辑时），避免每次打开文件多跑一遍全量 lex
+    state.blocks = [];
+    state.blocksStale = true;
     generateToc();
     addCopyCodeButtons();
     setupImageLightbox();
@@ -1638,7 +1647,7 @@ function bindEvents() {
     const el = e.target.closest('.render-element');
     if (!el) return;
     const idx = Number(el.dataset.elIdx);
-    const block = state.blocks[idx];
+    const block = ensureBlocks()[idx];
     if (!block || !block.editable) return;
     const narrow = window.innerWidth <= CONFIG.NARROW_MAX_WIDTH;
     if (state.layout !== 'split' && state.layout !== 'source') {
@@ -1662,7 +1671,7 @@ function bindEvents() {
     const lineDiv = e.target.closest('.source-line');
     if (!lineDiv) return;
     const lineNum = parseInt(lineDiv.dataset.line, 10);
-    const block = blockAtLine(state.blocks, lineNum);
+    const block = blockAtLine(ensureBlocks(), lineNum);
     if (block && block.editable && !state.isConvertedPreview) {
       e.preventDefault();
       enterBlockEdit(block);
