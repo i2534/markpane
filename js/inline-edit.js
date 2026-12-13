@@ -3,6 +3,10 @@
  *
  * 一个绝对定位的容器里放「行号列 + textarea」，覆盖在某个块的原始行位置上。
  * 只负责输入与外观，不碰文档状态：内容变化通过 onChange 交回调用方。
+ *
+ * 长行采用软换行（pre-wrap，无横向滚动条）。由于换行后「1 逻辑行 ≠ 1 视觉行」，
+ * 用一个隐藏镜像元素量出每个逻辑行换行后的视觉行数，据此动态计算容器高度、
+ * 行号列（逻辑行首行显示行号、续行留空）与虚拟列表占位，保持几何对齐。
  */
 
 const LINE_HEIGHT = 22;
@@ -29,22 +33,58 @@ export function openInlineEdit({ host, startLine, value, onChange, onResize, onD
   const input = document.createElement('textarea');
   input.className = 'source-inline-input';
   input.value = value;
-  input.wrap = 'off';
+  input.wrap = 'soft';
   input.spellcheck = false;
   input.autocapitalize = 'off';
   input.setAttribute('aria-label', '编辑源码片段');
 
-  host.append(gutter, input);
+  // 隐藏镜像：与 textarea 内容区同宽同字体同换行规则，用于量每逻辑行的视觉行数
+  const mirror = document.createElement('div');
+  mirror.className = 'source-inline-mirror';
+  mirror.setAttribute('aria-hidden', 'true');
+
+  host.append(gutter, input, mirror);
 
   let closed = false;
   let composing = false;
+  let lastWidth = -1;
+  let perLineRows = [];
+
+  function contentWidth() {
+    const cs = getComputedStyle(input);
+    return Math.max(1, input.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight));
+  }
+
+  /** 量一个逻辑行软换行后占几个视觉行 */
+  function measureLineRows(line, width) {
+    const cs = getComputedStyle(input);
+    mirror.style.width = `${width}px`;
+    mirror.style.fontFamily = cs.fontFamily;
+    mirror.style.fontSize = cs.fontSize;
+    mirror.style.fontWeight = cs.fontWeight;
+    mirror.style.lineHeight = `${LINE_HEIGHT}px`;
+    mirror.style.letterSpacing = cs.letterSpacing;
+    mirror.style.whiteSpace = cs.whiteSpace;
+    mirror.style.wordBreak = cs.wordBreak;
+    mirror.style.overflowWrap = cs.overflowWrap;
+    mirror.style.tabSize = cs.tabSize;
+    mirror.textContent = line;
+    return Math.max(1, Math.round(mirror.offsetHeight / LINE_HEIGHT));
+  }
+
+  function computeLayout() {
+    const width = contentWidth();
+    const lines = input.value.split('\n');
+    perLineRows = lines.map((l) => measureLineRows(l, width));
+    return perLineRows.reduce((a, b) => a + b, 0);
+  }
 
   function renderGutter() {
-    const rows = input.value.split('\n').length;
     let html = '';
-    for (let i = 0; i < rows; i += 1) {
+    perLineRows.forEach((rows, i) => {
       html += `<div class="source-inline-num">${startLine + i}</div>`;
-    }
+      for (let k = 1; k < rows; k += 1) html += '<div class="source-inline-num source-inline-cont"></div>';
+    });
     gutterInner.innerHTML = html;
   }
 
@@ -52,12 +92,15 @@ export function openInlineEdit({ host, startLine, value, onChange, onResize, onD
     gutterInner.style.transform = `translateY(${-input.scrollTop}px)`;
   }
 
-  function syncHeight() {
-    const rows = Math.max(MIN_ROWS, input.value.split('\n').length + 1);
-    const height = rows * LINE_HEIGHT;
+  function relayout() {
+    const visualRows = Math.max(MIN_ROWS, computeLayout());
+    renderGutter();
+    const height = visualRows * LINE_HEIGHT;
     host.style.height = `${height}px`;
     input.style.height = `${height}px`;
-    if (typeof onResize === 'function') onResize(Math.ceil(height / LINE_HEIGHT));
+    lastWidth = input.clientWidth;
+    if (typeof onResize === 'function') onResize(visualRows);
+    syncGutter();
   }
 
   function emitChange() {
@@ -68,21 +111,19 @@ export function openInlineEdit({ host, startLine, value, onChange, onResize, onD
   function finish(cancelled) {
     if (closed) return;
     closed = true;
+    if (resizeObserver) resizeObserver.disconnect();
     if (typeof onDone === 'function') onDone({ cancelled, value: input.value });
   }
 
   input.addEventListener('input', () => {
-    renderGutter();
-    syncHeight();
-    syncGutter();
+    relayout();
     emitChange();
   });
   input.addEventListener('scroll', syncGutter, { passive: true });
   input.addEventListener('compositionstart', () => { composing = true; });
   input.addEventListener('compositionend', () => {
     composing = false;
-    renderGutter();
-    syncHeight();
+    relayout();
     emitChange();
   });
   input.addEventListener('keydown', (e) => {
@@ -108,8 +149,16 @@ export function openInlineEdit({ host, startLine, value, onChange, onResize, onD
     }, 0);
   });
 
-  renderGutter();
-  syncHeight();
+  // 面板拖宽/窗口缩放改变 textarea 宽度时重新量换行
+  const resizeObserver = typeof ResizeObserver === 'function'
+    ? new ResizeObserver(() => {
+      if (closed) return;
+      if (input.clientWidth !== lastWidth) relayout();
+    })
+    : null;
+  if (resizeObserver) resizeObserver.observe(input);
+
+  relayout();
   input.focus();
   const caret = input.value.length;
   input.setSelectionRange(caret, caret);

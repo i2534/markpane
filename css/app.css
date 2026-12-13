@@ -668,7 +668,7 @@ pre.mermaid-error-block {
   border: 0;
   outline: 0;
   resize: none;
-  overflow: auto;
+  overflow: hidden;
   background: transparent;
   color: var(--source-text);
   caret-color: var(--primary);
@@ -676,9 +676,25 @@ pre.mermaid-error-block {
   font-size: 13px;
   line-height: 22px;
   padding: 0 12px;
-  white-space: pre;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
   tab-size: 2;
 }
+/* 换行测量镜像：不可见、不占布局，仅用于量逻辑行的视觉行数 */
+.source-inline-mirror {
+  position: absolute;
+  left: 0;
+  top: 0;
+  visibility: hidden;
+  pointer-events: none;
+  padding: 0;
+  border: 0;
+  height: auto;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
+/* 软换行续行：行号留空 */
+.source-inline-cont { color: transparent; }
 /* 编辑态徽标（源码面板头部） */
 .edit-badge {
   display: none;

@@ -779,8 +779,11 @@ function enterBlockEdit(block) {
   block = resolved;
 
   const raw = state.rawText.slice(block.start, block.end);
-  const visualLines = Math.max(3, block.lineEnd - block.lineStart + 1);
-  const host = virtualSource.setEditRange({ lineStart: block.lineStart, visualLines });
+  const host = virtualSource.setEditRange({
+    lineStart: block.lineStart,
+    lineEnd: block.lineEnd,
+    visualRows: Math.max(3, block.lineEnd - block.lineStart + 1),
+  });
 
   state.editBlock = block;
   state.editOriginal = raw;
@@ -796,7 +799,7 @@ function enterBlockEdit(block) {
     startLine: block.lineStart,
     value: raw,
     onChange: (value) => scheduleBlockPreview(value),
-    onResize: (lines) => virtualSource.updateEditRange({ visualLines: lines }),
+    onResize: (visualRows) => virtualSource.updateEditRange({ visualRows }),
     onDone: (result) => {
       if (inlineEditor === editor) finishBlockEdit(result);
     },
