@@ -476,8 +476,12 @@ function setupFileWatcher({ file, handle }) {
     handle,
     getFile: () => handle.getFile(),
     onChange: function handleChange(newFile) {
-      // 正在写盘：自己的保存尚未收尾，推迟到保存完成后再比对，避免误报"外部修改"
-      if (state.saving) { setTimeout(() => handleChange(newFile), 400); return; }
+      // 正在写盘：自己的保存尚未收尾，推迟到保存完成后重新取新鲜文件再比对，
+      // 避免复用写入中途捕获的过期快照（其指纹与保存后的 lastStamp 不符会误判外部改动）。
+      if (state.saving) {
+        setTimeout(() => { handle.getFile().then((f) => handleChange(f)).catch(() => {}); }, 400);
+        return;
+      }
       // 自己刚保存的那次写入会被监听器当成"外部改动"，用指纹忽略
       const stamp = `${newFile.lastModified}:${newFile.size}`;
       if (stamp === state.lastStamp) return;
