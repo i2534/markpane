@@ -181,6 +181,15 @@ body {
   border-color: var(--primary);
   color: var(--primary);
 }
+.tool-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.tool-btn:disabled:hover {
+  background: none;
+  border-color: var(--border);
+  color: var(--text-secondary);
+}
 .tool-btn.active {
   background: var(--primary);
   color: #fff;

@@ -45,7 +45,8 @@ const state = {
   editFreezeEver: false,     // 本次编辑是否发生过冻结（结束时需整篇重建）
   editSnapshot: '',          // 进入编辑时的整篇原文（取消/undo 用）
   editValue: '',             // 编辑框当前值
-  undoStack: [],             // 块级撤销栈（{start, oldText, newText}）
+  undoStack: [],             // 块级撤销栈（整篇快照）
+  redoStack: [],             // 块级重做栈（整篇快照）
   currentFileHandle: null,
   savedText: '',
   fileEol: '\n',
@@ -63,6 +64,8 @@ const DOM = {
   sourceCode: document.getElementById('sourceCode'),
   sourceEmpty: document.getElementById('sourceEmpty'),
   editBadge: document.getElementById('editBadge'),
+  undoBtn: document.getElementById('undoBtn'),
+  redoBtn: document.getElementById('redoBtn'),
   fileName: document.getElementById('fileName'),
   tocItems: document.getElementById('tocItems'),
   toc: document.getElementById('toc'),
@@ -390,7 +393,7 @@ function loadFile(file, opts = {}) {
       await renderMarkdown(decoded, file.name);
       state.savedText = state.rawText;
       state.currentFileHandle = opts.handle || null;
-      state.undoStack = [];
+      state.undoStack = []; state.redoStack = []; updateUndoRedoUI();
       state.lastStamp = `${file.lastModified}:${file.size}`;
       updateDirtyIndicator();
       if (opts.handle) {
@@ -448,7 +451,7 @@ async function loadNonMarkdownFile(file, handle, opts = {}) {
     // 转换预览建立保存基线：rawText 即"已保存"，避免外部改动误弹"保留我的改动"
     state.savedText = state.rawText;
     state.lastStamp = `${file.lastModified}:${file.size}`;
-    state.undoStack = [];
+    state.undoStack = []; state.redoStack = []; updateUndoRedoUI();
     updateDirtyIndicator();
     setProgress(false);
     setStatus(`已转换为 Markdown 预览（${file.name}）`, 'success', { persist: true });
@@ -742,15 +745,33 @@ function discardEditSession() {
   inlineEditor = null;
   if (DOM.editBadge) DOM.editBadge.classList.remove('show');
   virtualSource.clearEditRange();
+  updateUndoRedoUI();
+}
+
+function trimStack(stack) {
+  while (stack.length > 20) stack.shift();
+  let total = stack.reduce((n, t) => n + t.length, 0);
+  while (stack.length > 1 && total > 8 * 1024 * 1024) {
+    total -= stack.shift().length;
+  }
 }
 
 function pushUndoSnapshot(text) {
   state.undoStack.push(text);
-  while (state.undoStack.length > 20) state.undoStack.shift();
-  let total = state.undoStack.reduce((n, t) => n + t.length, 0);
-  while (state.undoStack.length > 1 && total > 8 * 1024 * 1024) {
-    total -= state.undoStack.shift().length;
-  }
+  trimStack(state.undoStack);
+  state.redoStack.length = 0; // 新提交使 redo 分支失效
+}
+
+function pushRedoSnapshot(text) {
+  state.redoStack.push(text);
+  trimStack(state.redoStack);
+}
+
+/** 同步撤销/重做按钮可用态；编辑中禁用，避免误丢未提交输入 */
+function updateUndoRedoUI() {
+  const editing = Boolean(state.editBlock);
+  if (DOM.undoBtn) DOM.undoBtn.disabled = editing || !state.undoStack.length;
+  if (DOM.redoBtn) DOM.redoBtn.disabled = editing || !state.redoStack.length;
 }
 
 function enterBlockEdit(block) {
@@ -793,6 +814,7 @@ function enterBlockEdit(block) {
   state.editFreezeEver = false;
   if (DOM.editBadge) DOM.editBadge.classList.add('show');
   setStatus('编辑中 · Ctrl+Enter 提交 · Esc 取消 · Ctrl+S 保存', 'info');
+  updateUndoRedoUI();
 
   const editor = openInlineEdit({
     host,
@@ -911,11 +933,29 @@ function undoBlockEdit() {
     setStatus('没有可撤销的编辑', 'info');
     return;
   }
+  pushRedoSnapshot(state.rawText);
   const snapshot = state.undoStack.pop();
   state.rawText = snapshot;
   renderMarkdown(state.rawText, state.currentFileName, { restoreScroll: true });
   updateDirtyIndicator();
+  updateUndoRedoUI();
   setStatus('已撤销上一次块编辑', 'info');
+}
+
+function redoBlockEdit() {
+  if (!state.redoStack.length) {
+    setStatus('没有可重做的编辑', 'info');
+    return;
+  }
+  // 直接压 undo 栈（不能用 pushUndoSnapshot，那会清空 redo）
+  state.undoStack.push(state.rawText);
+  trimStack(state.undoStack);
+  const snapshot = state.redoStack.pop();
+  state.rawText = snapshot;
+  renderMarkdown(state.rawText, state.currentFileName, { restoreScroll: true });
+  updateDirtyIndicator();
+  updateUndoRedoUI();
+  setStatus('已重做上一次块编辑', 'info');
 }
 
 const reloadFileDebounced = debounce(async (file) => {
@@ -939,7 +979,7 @@ const reloadFileDebounced = debounce(async (file) => {
     await renderMarkdown(decoded, file.name, { restoreScroll: true });
     state.savedText = state.rawText;
     state.lastStamp = `${file.lastModified}:${file.size}`;
-    state.undoStack = [];
+    state.undoStack = []; state.redoStack = []; updateUndoRedoUI();
     updateDirtyIndicator();
   } catch (err) {
     console.error('自动重载失败:', err);
@@ -1832,6 +1872,9 @@ function bindEvents() {
     }
   });
 
+  DOM.undoBtn.addEventListener('click', () => undoBlockEdit());
+  DOM.redoBtn.addEventListener('click', () => redoBlockEdit());
+
   DOM.copyBtn.addEventListener('click', () => {
     if (!state.rawText) { setStatus('没有可复制的内容', 'warning'); return; }
     // 复制前收尾编辑会话，确保复制的是含最后输入的源码
@@ -1952,6 +1995,12 @@ function bindEvents() {
         if (state.editBlock) return; // 编辑态内保持原生文本撤销
         e.preventDefault();
         undoBlockEdit();
+        return;
+      }
+      if ((e.key.toLowerCase() === 'z' && e.shiftKey) || e.key.toLowerCase() === 'y') {
+        if (state.editBlock) return; // 编辑态内保持原生文本重做
+        e.preventDefault();
+        redoBlockEdit();
         return;
       }
       if (e.key.toLowerCase() === 's') {
