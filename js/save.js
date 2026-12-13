@@ -51,8 +51,11 @@ export async function saveToHandle(handle, normalizedText, opts) {
   const writable = await handle.createWritable();
   try {
     await writable.write(encodeForWrite(normalizedText, opts));
-  } finally {
     await writable.close();
+  } catch (err) {
+    // 写入失败必须 abort：close() 会把半截内容提交进原文件，反而改坏它
+    try { await writable.abort(); } catch (_) { /* ignore */ }
+    throw err;
   }
   const file = await handle.getFile();
   return { size: file.size, lastModified: file.lastModified };
