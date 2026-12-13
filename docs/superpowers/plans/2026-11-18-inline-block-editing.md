@@ -411,3 +411,24 @@ git commit -m "test(edit): 片段编辑回归与真机验证"
 | 10 | Minor | 编辑代码块后复制按钮消失 | `addCopyCodeButtons` 处理 root 自身 |
 
 验证：`node --test` 12/12；浏览器实测覆盖上述 1–10 条场景（提交终值、拆分后撤销、清空删除、fallback 双击、复制按钮、切换块、冻结往返映射）。
+
+## 第二轮对抗评审与修复（2026-12-13）
+
+用户要求再审查测试。独立评审（fresh context，真实 Chrome + OPFS 真句柄 + FileSystemObserver 实测）在第一轮修复基础上又发现 3 Critical / 5 Important / 2 Minor，全部修复（`ff03761`）：
+
+| # | 级别 | 问题 | 修复 | 验证 |
+|---|---|---|---|---|
+| C1 | Critical | Ctrl+S/下载/导出/复制不冲刷编辑会话，防抖窗口内最后输入丢失；关页不拦截 | 这些操作前先 finishBlockEdit；beforeunload 纳入编辑态脏判定 | 实测：窗口内输入 XYZ 立即 Ctrl+S，下载含 XYZ |
+| C2 | Critical | savedText 在写盘 await 后用实时 rawText，写盘期间继续输入被误判已保存 | 写盘前定格 textToSave，savedText=textToSave | 代码核实（全路径需 OS 选择器，无法自动化） |
+| C3 | Critical | 冻结/删除收尾后切换块产生孤儿引用，输入静默丢弃；空块删除 index<0 截断到文件尾 | enterBlockEdit 在 finish 后按内容+位置重解析目标块；index<0 拒绝删除；renderMarkdown generation 重入保护 | 实测：冻结后切换块输入正常应用；空块删除只删该块 |
+| I4 | Important | wasFrozen 在终值应用前定格，终值触发冻结跳过整篇重建 | wasFrozen 移到终值应用之后 | 实测：终值含落单围栏，结束后整篇重建、状态栏不再谎报 |
+| I5 | Important | 外部改动撞编辑会话静默重载丢输入；重载防抖窗口内提交也丢 | onChange 把编辑会话视同脏；重载前收尾会话并复查 | 代码核实 |
+| I6 | Important | saveToHandle 写失败 finally close() 提交半截内容改坏原文件 | 改 try/catch abort | 实测：模拟写失败，原文件完整保留 |
+| I7 | Important | 自写识别竞态，watcher 先于保存收尾误报外部修改 | saving 标志 + watcher 推迟比对 | 代码核实 |
+| I8 | Important | 转换预览保存基线未建立，只读预览弹无意义 confirm | 转换成功后 savedText=rawText+lastStamp；提取为空重置标记 | 代码核实 |
+| M9 | Minor | 增量替换不刷新后续元素 data-source-line | 位移循环同步写 dataset | 代码核实 |
+| M10 | Minor | 无改动提交污染 undo 栈；编辑期间脏标记不刷新 | 有改动才入栈；applyBlockText 刷新脏标记 | 实测：无改动提交后 undo 提示"没有可撤销" |
+
+回归实测：增量只改目标块、三次编辑三次撤销精确还原、Esc 还原、CRLF+BOM 往返保真、控制台 0 error、node --test 12/12。
+
+**验证边界**：C2/I5/I7/I8 涉及"带文件句柄的完整保存/watcher 路径"，需 OS 文件选择器授权（无法自动化），已逐行核实补丁逻辑正确；其余均浏览器实测。Windows 真机 CRLF 写回仍待真机环境。
