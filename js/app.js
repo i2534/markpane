@@ -62,6 +62,7 @@ const DOM = {
   emptyState: document.getElementById('emptyState'),
   sourceCode: document.getElementById('sourceCode'),
   sourceEmpty: document.getElementById('sourceEmpty'),
+  editBadge: document.getElementById('editBadge'),
   fileName: document.getElementById('fileName'),
   tocItems: document.getElementById('tocItems'),
   toc: document.getElementById('toc'),
@@ -739,6 +740,7 @@ function discardEditSession() {
   state.editBlock = null;
   state.editFreeze = null;
   inlineEditor = null;
+  if (DOM.editBadge) DOM.editBadge.classList.remove('show');
   virtualSource.clearEditRange();
 }
 
@@ -786,6 +788,8 @@ function enterBlockEdit(block) {
   state.editSnapshot = state.rawText;
   state.editFreeze = null;
   state.editFreezeEver = false;
+  if (DOM.editBadge) DOM.editBadge.classList.add('show');
+  setStatus('编辑中 · Ctrl+Enter 提交 · Esc 取消 · Ctrl+S 保存', 'info');
 
   const editor = openInlineEdit({
     host,
