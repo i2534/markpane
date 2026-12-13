@@ -13,6 +13,9 @@ import { createSyncScrollController } from './sync-scroll.js';
 import { isFsSupported, openFileFromPicker, createFileWatcher, saveFileHandle } from './file-system.js';
 import { convertToMarkdown, warmUpAnyDoc, isAnyDocEngineReady } from './anydoc-loader.js';
 import { registerServiceWorker, initFileHandling } from './pwa.js';
+import { buildBlocks, blockAtLine, replaceBlock, countRenderableTokens } from './blocks.js';
+import { openInlineEdit } from './inline-edit.js';
+import { detectBom, detectEol, encodeForWrite, saveToHandle } from './save.js';
 
 const state = {
   rawText: '',
@@ -32,6 +35,23 @@ const state = {
   renderScrollTop: 0,
   isConvertedPreview: false, // 当前是 AnyDoc 转换出的只读预览
   progressActive: false,     // 状态栏进行中（转换/读取）标记
+  blocks: [],                // 源码块索引（按需构建）
+  blocksStale: true,         // 需要重建块索引
+  statsLines: 0,
+  statsChars: 0,
+  editBlock: null,           // 正在编辑的块
+  editOriginal: '',          // 进入编辑时的块原文（Esc 还原用）
+  editFreeze: null,          // { pendingText } 预览冻结中
+  editFreezeEver: false,     // 本次编辑是否发生过冻结（结束时需整篇重建）
+  editSnapshot: '',          // 进入编辑时的整篇原文（取消/undo 用）
+  editValue: '',             // 编辑框当前值
+  undoStack: [],             // 块级撤销栈（{start, oldText, newText}）
+  currentFileHandle: null,
+  savedText: '',
+  fileEol: '\n',
+  fileBom: false,
+  lastStamp: '',
+  saving: false,             // 正在写盘（watcher 据此推迟自写判定）
 };
 
 const RELOAD_DEBOUNCE_MS = 500;
@@ -356,16 +376,30 @@ function loadFile(file, opts = {}) {
     return;
   }
   setStatus('正在读取文件...', 'info');
-  document.title = `${file.name} - Markdown 渲染器`;
-  const reader = new FileReader();
-  reader.onload = async (e) => {
-    await renderMarkdown(e.target.result, file.name);
-    if (opts.handle) {
-      setupFileWatcher({ file, handle: opts.handle });
+  // 只写文件名：PWA 窗口标题由 Chromium 自动补成「Markdown 渲染器 - <页面标题>」，
+  // 页面里再拼一次应用名就会重复（见 WebAppBrowserController::GetTitle）。
+  document.title = file.name;
+  (async () => {
+    try {
+      // 用 arrayBuffer 读，才能在归一化之前采集 BOM 与换行符
+      const buffer = await file.arrayBuffer();
+      state.fileBom = detectBom(new Uint8Array(buffer));
+      const decoded = new TextDecoder('utf-8').decode(buffer);
+      state.fileEol = detectEol(decoded);
+      await renderMarkdown(decoded, file.name);
+      state.savedText = state.rawText;
+      state.currentFileHandle = opts.handle || null;
+      state.undoStack = [];
+      state.lastStamp = `${file.lastModified}:${file.size}`;
+      updateDirtyIndicator();
+      if (opts.handle) {
+        setupFileWatcher({ file, handle: opts.handle });
+      }
+    } catch (err) {
+      console.error('读取文件失败:', err);
+      setStatus('文件读取失败', 'error');
     }
-  };
-  reader.onerror = () => setStatus('文件读取失败', 'error');
-  reader.readAsText(file, 'UTF-8');
+  })();
 }
 
 /**
@@ -379,8 +413,9 @@ function loadFile(file, opts = {}) {
  */
 async function loadNonMarkdownFile(file, handle, opts = {}) {
   setProgress(true, '正在读取文件...');
-  document.title = `${file.name} - Markdown 渲染器`;
+  document.title = file.name;
   state.isConvertedPreview = true;
+  state.savedText = '';
   let phaseTimer = null;
   try {
     const startTs = Date.now();
@@ -402,11 +437,18 @@ async function loadNonMarkdownFile(file, handle, opts = {}) {
 
     if (!md || !md.trim()) {
       setProgress(false);
+      // 提取为空：重置转换标记，避免残留上一文档状态而失去保存/关页保护
+      state.isConvertedPreview = false;
       setStatus('文档未能提取到文本（可能是不含文字层的扫描件）', 'warning', { persist: true });
       return;
     }
     setProgress(true, '正在渲染转换结果...');
     await renderMarkdown(md, file.name, { restoreScroll: opts.restoreScroll });
+    // 转换预览建立保存基线：rawText 即"已保存"，避免外部改动误弹"保留我的改动"
+    state.savedText = state.rawText;
+    state.lastStamp = `${file.lastModified}:${file.size}`;
+    state.undoStack = [];
+    updateDirtyIndicator();
     setProgress(false);
     setStatus(`已转换为 Markdown 预览（${file.name}）`, 'success', { persist: true });
     if (handle) {
@@ -433,7 +475,26 @@ function setupFileWatcher({ file, handle }) {
   const watcher = createFileWatcher({
     handle,
     getFile: () => handle.getFile(),
-    onChange: (newFile) => {
+    onChange: function handleChange(newFile) {
+      // 正在写盘：自己的保存尚未收尾，推迟到保存完成后重新取新鲜文件再比对，
+      // 避免复用写入中途捕获的过期快照（其指纹与保存后的 lastStamp 不符会误判外部改动）。
+      if (state.saving) {
+        setTimeout(() => { handle.getFile().then((f) => handleChange(f)).catch(() => {}); }, 400);
+        return;
+      }
+      // 自己刚保存的那次写入会被监听器当成"外部改动"，用指纹忽略
+      const stamp = `${newFile.lastModified}:${newFile.size}`;
+      if (stamp === state.lastStamp) return;
+      // 进行中的编辑会话（含防抖窗口内未应用的输入）视同有未保存改动
+      const editingDirty = state.editBlock && inlineEditor
+        && inlineEditor.getValue() !== state.editOriginal;
+      if (state.rawText !== state.savedText || editingDirty) {
+        const keepMine = window.confirm('文件已被外部修改。\n确定：保留我的改动（保存时覆盖）\n取消：重新加载磁盘内容（丢弃我的改动）');
+        if (keepMine) {
+          setStatus('文件已被外部修改，保存时会覆盖', 'warning');
+          return;
+        }
+      }
       // 与手动打开共享防抖：合并编辑器的连续保存
       // 转换预览（PDF/Office）走重新转换，普通文本走重新渲染
       if (state.isConvertedPreview) {
@@ -463,19 +524,420 @@ function restoreScrollPosition(behavior = 'auto') {
   }
 }
 
+/* ==================== 片段就地编辑 ==================== */
+
+const PREVIEW_DEBOUNCE_MS = 200;
+let inlineEditor = null;
+let blockPreviewTimer = null;
+let renderGeneration = 0;    // renderMarkdown 重入保护
+
+function countCharsOf(text) {
+  return String(text).replace(/\s+/g, '').length;
+}
+
+/** 判断这次编辑是否需要暂停实时预览 */
+function freezeReason(block, raw) {
+  if (!block || !block.element) return 'fallback';
+  if (countRenderableTokens(raw) !== 1) return 'split';
+  const fences = (raw.match(/^\s{0,3}(```|~~~)/gm) || []).length;
+  if (fences % 2 === 1) return 'fence';
+  if (fences > 0 && block.type !== 'code') return 'fence';
+  if (/^\s{0,3}<(div|details|section|table|figure|pre|script|style|iframe)\b/im.test(raw)) return 'html';
+  if (/\]\[|\[\^/.test(raw)) return 'ref';
+  if (/^\s{0,3}```mermaid/m.test(raw)) return 'mermaid';
+  return null;
+}
+
+function updateStatsIncremental(oldText, newText) {
+  const lineDelta = String(newText).split('\n').length - String(oldText).split('\n').length;
+  state.statsLines += lineDelta;
+  state.statsChars += countCharsOf(newText) - countCharsOf(oldText);
+  DOM.statsInfo.textContent = `${state.statsLines} 行 · ${state.statsChars} 字符`;
+}
+
+function downloadCopy() {
+  const text = encodeForWrite(state.rawText, { eol: state.fileEol, bom: state.fileBom });
+  const blob = new Blob([text], { type: 'text/markdown;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = state.currentFileName || 'untitled.md';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  state.savedText = state.rawText;
+  updateDirtyIndicator();
+  setStatus('已下载副本（当前文件没有写入权限）', 'warning');
+}
+
+async function saveCurrentFile() {
+  if (!state.currentFileName) return;
+  if (state.isConvertedPreview) {
+    setStatus('转换预览为只读，不能保存', 'info');
+    return;
+  }
+  // 先结束进行中的编辑会话：把 textarea 终值（含防抖窗口内的最后输入）应用进 rawText，
+  // 否则 Ctrl+S 会保存/下载旧文本，丢掉最后几次 keystroke。
+  if (state.editBlock) finishBlockEdit({ cancelled: false });
+  const handle = state.currentFileHandle;
+  if (!handle) {
+    downloadCopy();
+    return;
+  }
+  if (state.rawText === state.savedText) {
+    setStatus('没有需要保存的改动', 'info');
+    return;
+  }
+  // 写盘前定格要保存的文本：await 期间用户可能继续输入，savedText 只能对应实际写盘内容
+  const textToSave = state.rawText;
+  state.saving = true;
+  try {
+    const perm = await handle.queryPermission({ mode: 'readwrite' });
+    if (perm !== 'granted') {
+      const req = await handle.requestPermission({ mode: 'readwrite' });
+      if (req !== 'granted') {
+        setStatus('没有写入权限，已改为下载副本', 'warning');
+        downloadCopy();
+        return;
+      }
+    }
+    const { size, lastModified } = await saveToHandle(handle, textToSave, {
+      eol: state.fileEol,
+      bom: state.fileBom,
+    });
+    state.lastStamp = `${lastModified}:${size}`;
+    state.savedText = textToSave;
+    updateDirtyIndicator();
+    setStatus(`已保存 · ${new Date().toLocaleTimeString('zh-CN')}`, 'success');
+  } catch (err) {
+    console.error('保存失败:', err);
+    setStatus('保存失败: ' + (err?.message || '未知错误'), 'error');
+  } finally {
+    state.saving = false;
+  }
+}
+
+/** 标题与文件名旁的未保存标记 */
+function updateDirtyIndicator() {
+  const dirty = Boolean(state.currentFileName) && state.rawText !== state.savedText;
+  const base = state.currentFileName || '';
+  document.title = dirty ? `● ${base}` : base;
+  DOM.fileName.textContent = base + (state.isConvertedPreview ? '（转换预览）' : '') + (dirty ? ' ●' : '');
+}
+
+/** 只重渲染被编辑的那一个块 */
+function renderBlockOnly(block, raw, oldLineStart, oldLineEnd) {
+  const el = block.element;
+  if (!el) return false;
+
+  let clean;
+  try {
+    const html = marked.parse(raw);
+    clean = DOMPurify.sanitize(html, { ADD_ATTR: ['target'], ADD_TAGS: ['details', 'summary'] });
+  } catch (e) {
+    console.warn('单块渲染失败', e);
+    return false;
+  }
+
+  const tpl = document.createElement('template');
+  tpl.innerHTML = clean;
+  const nodes = Array.from(tpl.content.children);
+  if (nodes.length !== 1) return false;
+
+  const next = nodes[0];
+  const elIdx = Number(el.dataset.elIdx);
+  el.replaceWith(next);
+
+  next.classList.add('render-element');
+  if (Number.isFinite(elIdx)) next.dataset.elIdx = String(elIdx);
+  next.dataset.sourceLine = String(block.lineStart);
+  next.dataset.sourceEndLine = String(block.lineEnd);
+  block.element = next;
+
+  const lineDelta = (block.lineEnd - block.lineStart) - (oldLineEnd - oldLineStart);
+  for (const m of state.lineMappings) {
+    if (m.elIdx > elIdx) {
+      m.sourceLine += lineDelta;
+      m.sourceEndLine += lineDelta;
+      if (m.el) {
+        m.el.dataset.sourceLine = String(m.sourceLine);
+        m.el.dataset.sourceEndLine = String(m.sourceEndLine);
+      }
+    } else if (m.elIdx === elIdx) {
+      m.el = next;
+      m.sourceLine = block.lineStart;
+      m.sourceEndLine = block.lineEnd;
+    }
+  }
+
+  if (libReady.hljs) {
+    next.querySelectorAll('pre code').forEach((code) => {
+      const lang = Array.from(code.classList).find((c) => c.startsWith('language-'))?.replace('language-', '');
+      if (lang && hljs.getLanguage(lang)) {
+        try { hljs.highlightElement(code); } catch (_) { /* ignore */ }
+      }
+    });
+  }
+  renderKaTeX(next);
+  addCopyCodeButtons(next);
+  setupImageLightbox(next);
+  generateToc();
+  return true;
+}
+
+/** 编辑框内容变化（防抖）。块对象会被替换，所以永远从 state.editBlock 取当前引用 */
+function scheduleBlockPreview(value) {
+  state.editValue = value;
+  if (blockPreviewTimer) clearTimeout(blockPreviewTimer);
+  blockPreviewTimer = setTimeout(() => {
+    blockPreviewTimer = null;
+    applyBlockText(value);
+  }, PREVIEW_DEBOUNCE_MS);
+}
+
+function applyBlockText(newText) {
+  const block = state.editBlock;
+  if (!block) return;
+  const index = state.blocks.indexOf(block);
+  if (index < 0) return;
+
+  const oldBlock = state.blocks[index];
+  const oldText = state.rawText.slice(oldBlock.start, oldBlock.end);
+  const oldLineStart = oldBlock.lineStart;
+  const oldLineEnd = oldBlock.lineEnd;
+
+  const { text, blocks } = replaceBlock(state.rawText, state.blocks, index, newText);
+  state.rawText = text;
+  state.blocks = blocks;
+  const block2 = state.blocks[index];
+  state.editBlock = block2;
+
+  updateStatsIncremental(oldText, state.rawText.slice(block2.start, block2.end));
+  updateDirtyIndicator();
+
+  const reason = freezeReason(block2, newText);
+  if (reason) {
+    if (!state.editFreeze) setStatus('预览已暂停，结束编辑后更新', 'info');
+    state.editFreeze = { pendingText: newText, reason };
+    state.editFreezeEver = true;
+    return;
+  }
+  state.editFreeze = null;
+  if (!renderBlockOnly(block2, newText, oldLineStart, oldLineEnd)) {
+    state.editFreeze = { pendingText: newText, reason: 'render-failed' };
+    state.editFreezeEver = true;
+    setStatus('预览已暂停，结束编辑后更新', 'info');
+  }
+}
+
+function discardEditSession() {
+  if (blockPreviewTimer) {
+    clearTimeout(blockPreviewTimer);
+    blockPreviewTimer = null;
+  }
+  state.editBlock = null;
+  state.editFreeze = null;
+  inlineEditor = null;
+  virtualSource.clearEditRange();
+}
+
+function pushUndoSnapshot(text) {
+  state.undoStack.push(text);
+  while (state.undoStack.length > 20) state.undoStack.shift();
+  let total = state.undoStack.reduce((n, t) => n + t.length, 0);
+  while (state.undoStack.length > 1 && total > 8 * 1024 * 1024) {
+    total -= state.undoStack.shift().length;
+  }
+}
+
+function enterBlockEdit(block) {
+  if (!block || !block.editable) return false;
+  if (state.isConvertedPreview) {
+    setStatus('转换预览为只读，不能编辑', 'info');
+    return false;
+  }
+  // 先记下目标块内容与位置，再结束旧会话——旧会话若冻结过会整篇重渲染并清空块表，
+  // 传入的 block 可能成"孤儿"，必须在 finish 之后重新解析。
+  const targetRaw = state.rawText.slice(block.start, block.end);
+  const targetStart = block.start;
+  if (state.editBlock) finishBlockEdit({ cancelled: false });
+
+  const fresh = ensureBlocks();
+  let resolved = null;
+  let bestDist = Infinity;
+  for (const b of fresh) {
+    if (!b.editable) continue;
+    if (state.rawText.slice(b.start, b.end) === targetRaw) {
+      const dist = Math.abs(b.start - targetStart);
+      if (dist < bestDist) { bestDist = dist; resolved = b; }
+    }
+  }
+  if (!resolved) { setStatus('块位置已变化，请重新双击编辑', 'warning'); return false; }
+  block = resolved;
+
+  const raw = state.rawText.slice(block.start, block.end);
+  const visualLines = Math.max(3, block.lineEnd - block.lineStart + 1);
+  const host = virtualSource.setEditRange({ lineStart: block.lineStart, visualLines });
+
+  state.editBlock = block;
+  state.editOriginal = raw;
+  state.editValue = raw;
+  state.editSnapshot = state.rawText;
+  state.editFreeze = null;
+  state.editFreezeEver = false;
+
+  const editor = openInlineEdit({
+    host,
+    startLine: block.lineStart,
+    value: raw,
+    onChange: (value) => scheduleBlockPreview(value),
+    onResize: (lines) => virtualSource.updateEditRange({ visualLines: lines }),
+    onDone: (result) => {
+      if (inlineEditor === editor) finishBlockEdit(result);
+    },
+  });
+  inlineEditor = editor;
+  return true;
+}
+
+function finishBlockEdit({ cancelled = false, value } = {}) {
+  const block = state.editBlock;
+  if (!block) return;
+  const index = state.blocks.indexOf(block);
+  const finalValue = typeof value === 'string'
+    ? value
+    : (inlineEditor ? inlineEditor.getValue() : state.editOriginal);
+  const snapshot = state.editSnapshot;
+
+  if (blockPreviewTimer) {
+    clearTimeout(blockPreviewTimer);
+    blockPreviewTimer = null;
+  }
+
+  // 取消：整篇回到进入编辑前的快照
+  if (cancelled) {
+    discardEditSession();
+    state.rawText = snapshot;
+    renderMarkdown(state.rawText, state.currentFileName, { restoreScroll: true });
+    updateDirtyIndicator();
+    return;
+  }
+
+  // 清空块：确认后连同后面的分隔空行一起删掉
+  if (!String(finalValue).trim()) {
+    if (!window.confirm('删除这个块？')) {
+      discardEditSession();
+      state.rawText = snapshot;
+      renderMarkdown(state.rawText, state.currentFileName, { restoreScroll: true });
+      updateDirtyIndicator();
+      return;
+    }
+    if (index < 0) {
+      // 块已成孤儿：绝不回退到"删到文件尾"，恢复快照并提示
+      discardEditSession();
+      state.rawText = snapshot;
+      renderMarkdown(state.rawText, state.currentFileName, { restoreScroll: true });
+      updateDirtyIndicator();
+      setStatus('块位置已变化，未执行删除', 'warning');
+      return;
+    }
+    const nextStart = state.blocks[index + 1]
+      ? state.blocks[index + 1].start
+      : state.rawText.length;
+    pushUndoSnapshot(snapshot);
+    discardEditSession();
+    state.rawText = state.rawText.slice(0, block.start) + state.rawText.slice(nextStart);
+    renderMarkdown(state.rawText, state.currentFileName, { restoreScroll: true });
+    updateDirtyIndicator();
+    return;
+  }
+
+  // 结束动作可能落在防抖窗口内：先把最终值应用掉，避免丢最后一次输入
+  if (index >= 0) {
+    const current = state.rawText.slice(state.blocks[index].start, state.blocks[index].end);
+    if (finalValue !== current) {
+      state.editBlock = state.blocks[index];
+      applyBlockText(finalValue);
+    }
+  }
+
+  // wasFrozen 必须在终值应用之后判定：终值本身可能触发冻结（落单围栏/拆块等）
+  const wasFrozen = state.editFreezeEver || Boolean(state.editFreeze);
+  // 无实际改动的提交不入撤销栈，避免空操作浪费一步撤销
+  if (snapshot !== state.rawText) pushUndoSnapshot(snapshot);
+  const anchorIndex = state.blocks.findIndex((b) => b.start === block.start);
+  discardEditSession();
+  virtualSource.setLines(state.rawText);
+  const anchor = state.blocks[anchorIndex >= 0 ? anchorIndex : 0] || block;
+  DOM.sourceBody.scrollTop = Math.max(0, (anchor.lineStart - 1) * CONFIG.SOURCE_LINE_HEIGHT - 40);
+  virtualSource.refresh();
+
+  if (wasFrozen) {
+    renderMarkdown(state.rawText, state.currentFileName, { restoreScroll: true });
+  }
+  updateDirtyIndicator();
+}
+
+/** 按需构建块索引，并在对齐成立时绑定预览元素 */
+function ensureBlocks() {
+  if (!state.blocksStale && state.blocks.length > 0) return state.blocks;
+  state.blocks = buildBlocks(state.rawText);
+  state.blocksStale = false;
+  if (state.blocks.length > 0 && state.blocks.length === state.lineMappings.length) {
+    let aligned = true;
+    for (let i = 0; i < state.blocks.length; i += 1) {
+      if (state.lineMappings[i].sourceLine !== state.blocks[i].lineStart) {
+        aligned = false;
+        break;
+      }
+    }
+    if (aligned) {
+      state.blocks.forEach((b, i) => { b.element = state.lineMappings[i].el; });
+    }
+  }
+  return state.blocks;
+}
+
+function undoBlockEdit() {
+  if (!state.undoStack.length) {
+    setStatus('没有可撤销的编辑', 'info');
+    return;
+  }
+  const snapshot = state.undoStack.pop();
+  state.rawText = snapshot;
+  renderMarkdown(state.rawText, state.currentFileName, { restoreScroll: true });
+  updateDirtyIndicator();
+  setStatus('已撤销上一次块编辑', 'info');
+}
+
 const reloadFileDebounced = debounce(async (file) => {
   if (!file) return;
+  // 重载前收尾进行中的编辑会话，避免防抖窗口内的输入被静默丢弃；并复查脏状态
+  if (state.editBlock) finishBlockEdit({ cancelled: false });
+  if (state.rawText !== state.savedText) {
+    const keepMine = window.confirm('文件已被外部修改。\n确定：保留我的改动（保存时覆盖）\n取消：重新加载磁盘内容（丢弃我的改动）');
+    if (keepMine) { setStatus('文件已被外部修改，保存时会覆盖', 'warning'); return; }
+  }
   // 保留当前阅读位置，自动重载不打断阅读
   state.sourceScrollTop = DOM.sourceBody.scrollTop;
   state.renderScrollTop = DOM.renderBody.scrollTop;
-  if (state.currentFileName) document.title = `${state.currentFileName} - Markdown 渲染器`;
   setStatus('文件已变更，正在自动重载...', 'info', { persist: true });
-  const reader = new FileReader();
-  reader.onload = (e) => {
-    renderMarkdown(e.target.result, file.name, { restoreScroll: true });
-  };
-  reader.onerror = () => setStatus('自动重载失败: 文件读取失败', 'error');
-  reader.readAsText(file, 'UTF-8');
+  try {
+    // 与 loadFile 一致：用 arrayBuffer 采集 BOM/EOL，并重置保存基线
+    const buffer = await file.arrayBuffer();
+    state.fileBom = detectBom(new Uint8Array(buffer));
+    const decoded = new TextDecoder('utf-8').decode(buffer);
+    state.fileEol = detectEol(decoded);
+    await renderMarkdown(decoded, file.name, { restoreScroll: true });
+    state.savedText = state.rawText;
+    state.lastStamp = `${file.lastModified}:${file.size}`;
+    state.undoStack = [];
+    updateDirtyIndicator();
+  } catch (err) {
+    console.error('自动重载失败:', err);
+    setStatus('自动重载失败: 文件读取失败', 'error');
+  }
 }, RELOAD_DEBOUNCE_MS);
 
 const reloadConvertedDebounced = debounce(async (file, handle) => {
@@ -486,10 +948,10 @@ const reloadConvertedDebounced = debounce(async (file, handle) => {
   await loadNonMarkdownFile(file, handle, { restoreScroll: true });
 }, RELOAD_DEBOUNCE_MS);
 
-function renderKaTeX() {
+function renderKaTeX(root = DOM.content) {
   if (!libReady.katex) return;
   try {
-    renderMathInElement(DOM.content, {
+    renderMathInElement(root, {
       delimiters: [
         { left: '$$', right: '$$', display: true },
         { left: '$', right: '$', display: false },
@@ -787,8 +1249,9 @@ function generateToc() {
   DOM.tocItems.innerHTML = html;
 }
 
-function addCopyCodeButtons() {
-  DOM.content.querySelectorAll('pre').forEach((pre) => {
+function addCopyCodeButtons(root = DOM.content) {
+  const pres = root.matches?.('pre') ? [root, ...root.querySelectorAll('pre')] : [...root.querySelectorAll('pre')];
+  pres.forEach((pre) => {
     if (pre.querySelector('.copy-code-btn')) return;
     // 报错块自带“复制图块源码”按钮，避免再注入一个复制不到内容的按钮
     if (pre.classList.contains('mermaid-error-block')) return;
@@ -847,8 +1310,8 @@ function closeAboutPanel() {
   if (DOM.aboutPanel.contains(document.activeElement)) DOM.aboutBtn.focus();
 }
 
-function setupImageLightbox() {
-  DOM.content.querySelectorAll('img').forEach((img) => {
+function setupImageLightbox(root = DOM.content) {
+  root.querySelectorAll('img').forEach((img) => {
     // 暗色主题：包一层容器用于定位悬停工具条，避免重复包裹
     let wrap = img.closest('.img-wrap');
     if (!wrap) {
@@ -1000,8 +1463,12 @@ function navigateSearch(forward = true) {
 }
 
 async function renderMarkdown(text, name, opts = {}) {
+  // 渲染整篇会重建源码列表：先把未结束的就地编辑会话丢弃（不触发再次渲染）
+  if (state.editBlock) discardEditSession();
+  const gen = ++renderGeneration;
   state.rawText = String(text).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   text = state.rawText;
+  const textAtStart = text;
   state.currentFileName = name || '未命名.md';
   showLoading(true);
   try {
@@ -1053,8 +1520,15 @@ async function renderMarkdown(text, name, opts = {}) {
       await renderMermaidBlocks();
     }
 
+    // 重入保护：mermaid 异步期间若又开了编辑会话/又触发新渲染/文本已变，放弃本次收尾，
+    // 避免用旧快照覆盖正在编辑的视图与统计。
+    if (gen !== renderGeneration || state.editBlock || state.rawText !== textAtStart) return;
+
     virtualSource.setLines(text);
     markRenderElements();
+    // 块索引按需构建（首次进入编辑时），避免每次打开文件多跑一遍全量 lex
+    state.blocks = [];
+    state.blocksStale = true;
     generateToc();
     addCopyCodeButtons();
     setupImageLightbox();
@@ -1062,6 +1536,8 @@ async function renderMarkdown(text, name, opts = {}) {
 
     const lineCount = text.split('\n').length;
     const chars = text.replace(/\s+/g, '').length;
+    state.statsLines = lineCount;
+    state.statsChars = chars;
     DOM.statsInfo.textContent = `${lineCount} 行 · ${chars} 字符`;
 
     if (opts.restoreScroll) {
@@ -1148,6 +1624,11 @@ const EXPORT_THEME_VARS = {
 
 async function exportHTML() {
   if (!state.rawText) { setStatus('没有可导出的内容', 'warning'); return; }
+  // 导出前收尾编辑会话并整篇重建，确保导出的是含最后输入的最新预览
+  if (state.editBlock) {
+    finishBlockEdit({ cancelled: false });
+    await renderMarkdown(state.rawText, state.currentFileName, {});
+  }
   const htmlContent = getExportableHtml();
   const dark = state.isDark;
   let hljsCss = '';
@@ -1287,6 +1768,27 @@ function bindEvents() {
     }
   });
 
+  DOM.content.addEventListener('dblclick', (e) => {
+    if (e.target.closest('a, img')) return;
+    const el = e.target.closest('.render-element');
+    if (!el) return;
+    const idx = Number(el.dataset.elIdx);
+    const block = ensureBlocks()[idx];
+    // 只有块与元素确实绑定时才进入编辑；fallback 文档只滚动不编辑
+    if (!block || !block.editable || block.element !== el) {
+      if (block) syncCtl.withSyncDisabled(() => virtualSource.scrollToLine(block.lineStart));
+      return;
+    }
+    const narrow = window.innerWidth <= CONFIG.NARROW_MAX_WIDTH;
+    if (state.layout !== 'split' && state.layout !== 'source') {
+      setLayout(narrow ? 'source' : 'split', { persist: false });
+    } else if (narrow && state.layout !== 'source') {
+      setLayout('source', { persist: false });
+    }
+    syncCtl.withSyncDisabled(() => virtualSource.scrollToLine(block.lineStart));
+    enterBlockEdit(block);
+  });
+
   const onSourceLine = (e) => {
     const lineDiv = e.target.closest('.source-line');
     if (!lineDiv) return;
@@ -1295,7 +1797,18 @@ function bindEvents() {
     if (mapping) syncCtl.withSyncDisabled(() => scrollRenderToMapping(mapping, lineNum));
   };
   DOM.sourceCode.addEventListener('click', onSourceLine);
-  DOM.sourceCode.addEventListener('dblclick', onSourceLine);
+  DOM.sourceCode.addEventListener('dblclick', (e) => {
+    const lineDiv = e.target.closest('.source-line');
+    if (!lineDiv) return;
+    const lineNum = parseInt(lineDiv.dataset.line, 10);
+    const block = blockAtLine(ensureBlocks(), lineNum);
+    if (block && block.editable && !state.isConvertedPreview) {
+      e.preventDefault();
+      enterBlockEdit(block);
+      return;
+    }
+    onSourceLine(e);
+  });
 
   document.addEventListener('click', (e) => {
     if (e.target.classList.contains('toc-item')) {
@@ -1314,6 +1827,8 @@ function bindEvents() {
 
   DOM.copyBtn.addEventListener('click', () => {
     if (!state.rawText) { setStatus('没有可复制的内容', 'warning'); return; }
+    // 复制前收尾编辑会话，确保复制的是含最后输入的源码
+    if (state.editBlock) finishBlockEdit({ cancelled: false });
     navigator.clipboard.writeText(state.rawText).then(() => {
       DOM.copyBtn.textContent = '✅ 已复制';
       DOM.copyBtn.classList.add('copied');
@@ -1426,14 +1941,31 @@ function bindEvents() {
         e.preventDefault();
         DOM.syncScrollBtn.click();
       }
-      if (e.key === 's') {
+      if (e.key.toLowerCase() === 'z' && !e.shiftKey) {
+        if (state.editBlock) return; // 编辑态内保持原生文本撤销
         e.preventDefault();
-        exportHTML();
+        undoBlockEdit();
+        return;
+      }
+      if (e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        if (e.shiftKey) exportHTML();
+        else saveCurrentFile();
       }
       if (e.key === '\\' || e.key === '|') {
         e.preventDefault();
         DOM.layoutBtn.click();
       }
+    }
+  });
+
+  window.addEventListener('beforeunload', (e) => {
+    if (state.isConvertedPreview) return;
+    const editingDirty = state.editBlock && inlineEditor
+      && inlineEditor.getValue() !== state.editOriginal;
+    if (state.currentFileName && (state.rawText !== state.savedText || editingDirty)) {
+      e.preventDefault();
+      e.returnValue = '';
     }
   });
 
