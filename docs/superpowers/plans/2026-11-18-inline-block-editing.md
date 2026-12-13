@@ -432,3 +432,19 @@ git commit -m "test(edit): 片段编辑回归与真机验证"
 回归实测：增量只改目标块、三次编辑三次撤销精确还原、Esc 还原、CRLF+BOM 往返保真、控制台 0 error、node --test 12/12。
 
 **验证边界**：C2/I5/I7/I8 涉及"带文件句柄的完整保存/watcher 路径"，需 OS 文件选择器授权（无法自动化），已逐行核实补丁逻辑正确；其余均浏览器实测。Windows 真机 CRLF 写回仍待真机环境。
+
+## Windows 真机验证（2026-12-13，aigc-wpstest7 / Win10 + Edge 159）
+
+本地 vbox-win10 因沙箱无 root、/dev/vboxdrv 设备节点缺失无法启动；改用在线远程 Win10 真机 aigc-wpstest7（Edge 159.0.4402.55，Chromium 内核）。经 vmcp 部署 markpane（PowerShell HttpListener 静态服务 :8088）+ Edge CDP（vm_tunnel 9222）+ UIA 操作系统文件对话框驱动。
+
+| 场景 | 结果 | 证据 |
+|---|---|---|
+| 文件选择器拿真实句柄 | ✅ | 状态栏「已开启文件监听」；CRLF 文件解析 9 行 |
+| 编辑 → 真实 Ctrl+S → 权限弹窗「保存更改」→ 写回 NTFS | ✅ | 字节：BOM EF BB BF 保留、全 CRLF（bareLF=0）、尾换行保留、仅改块变化 |
+| 第二次保存（权限已授予，无弹窗） | ✅ | 数据正确写入（118 字节） |
+| 外部改动 → 自动重载 | ✅ | 页面显示外部内容、统计更新 |
+| 自写保存误报「自动重载失败」 | 🐛→✅ | 真机测出 I7 竞态（推迟复核复用过期 File 快照）；修复后显示「已保存」无错误（54e226e） |
+
+**真机新增修复**：`54e226e` 自写识别推迟复核改用 `handle.getFile()` 新鲜快照（此前复用写入中途的过期快照导致误判外部改动 + 重载失败）。
+
+**验证边界**：合成 `dispatchEvent` 不带用户激活，首次保存的 `requestPermission` 弹窗须用真实按键（CDP `Input.dispatchKeyEvent`）触发——已用真实 Ctrl+S + UIA 点击「保存更改」走通完整真实用户路径。
