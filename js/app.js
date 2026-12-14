@@ -776,10 +776,18 @@ const BLOCK_TYPE_NAMES = {
 };
 
 /** 历史菜单条目的人类可读标签 */
-function editLabel(block, newText) {
+/** 历史菜单条目标签：操作类型 + 块类型/行号 + 旧→新摘要 */
+function editLabel(block, newText, oldText) {
   const type = BLOCK_TYPE_NAMES[block?.type] || '块';
-  const snippet = String(newText || '').trim().replace(/\s+/g, ' ').slice(0, 14);
-  return `${type} · 行${block?.lineStart ?? '?'}${snippet ? ' · ' + snippet : ''}`;
+  const line = block?.lineStart ?? '?';
+  const clean = (t) => String(t || '').trim().replace(/\s+/g, ' ');
+  const snip = (t) => t.slice(0, 8);
+  const nw = clean(newText);
+  const od = clean(oldText);
+  if (!nw) return `🗑 删除${type} · 行${line}${od ? ' · ' + snip(od) : ''}`;
+  const op = countRenderableTokens(newText) > 1 ? '✂️ 拆分' : '✏️ 修改';
+  const change = od && od !== nw ? ` · ${snip(od)}→${snip(nw)}` : ' · ' + snip(nw);
+  return `${op}${type} · 行${line}${change}`;
 }
 
 /** 同步撤销/重做/历史按钮可用态；编辑中禁用，避免误丢未提交输入 */
@@ -981,7 +989,7 @@ function finishBlockEdit({ cancelled = false, value } = {}) {
     const nextStart = state.blocks[index + 1]
       ? state.blocks[index + 1].start
       : state.rawText.length;
-    pushUndoSnapshot(snapshot, editLabel(block, ''));
+    pushUndoSnapshot(snapshot, editLabel(block, '', state.editOriginal));
     discardEditSession();
     state.rawText = state.rawText.slice(0, block.start) + state.rawText.slice(nextStart);
     renderMarkdown(state.rawText, state.currentFileName, { restoreScroll: true });
@@ -1001,7 +1009,7 @@ function finishBlockEdit({ cancelled = false, value } = {}) {
   // wasFrozen 必须在终值应用之后判定：终值本身可能触发冻结（落单围栏/拆块等）
   const wasFrozen = state.editFreezeEver || Boolean(state.editFreeze);
   // 无实际改动的提交不入撤销栈，避免空操作浪费一步撤销
-  if (snapshot !== state.rawText) pushUndoSnapshot(snapshot, editLabel(block, finalValue));
+  if (snapshot !== state.rawText) pushUndoSnapshot(snapshot, editLabel(block, finalValue, state.editOriginal));
   discardEditSession();
   virtualSource.setLines(state.rawText);
   DOM.sourceBody.scrollTop = srcTop; // 保持退出前的阅读位置
