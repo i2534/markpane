@@ -196,7 +196,7 @@ body {
 /* 面板头栏：宽时单行；窄时整项换行（不中词折行）；标题/徽标/按钮组不缩 */
 .panel-header { flex-wrap: wrap; row-gap: 4px; }
 .panel-header > span, .panel-header .badge, .panel-header .edit-actions { white-space: nowrap; flex-shrink: 0; }
-.panel-header .search-box { flex: 1 1 80px; min-width: 80px; margin-left: 0; }
+.panel-header .search-box { flex: 1 1 60px; min-width: 60px; margin-left: 0; }
 .panel-header .search-input { width: 100%; min-width: 0; }
 .panel-header .toolbar { flex-shrink: 0; margin-left: 0; }
 .panel-header .copy-btn { white-space: nowrap; }
@@ -760,7 +760,7 @@ pre.mermaid-error-block {
   background: var(--primary);
   color: #fff;
   border-radius: 10px;
-  padding: 2px 10px;
+  padding: 2px 8px;
   font-size: 12px;
   font-weight: 600;
   animation: edit-badge-pulse 1.6s ease-in-out infinite;
