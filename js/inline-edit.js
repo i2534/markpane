@@ -132,7 +132,9 @@ export function openInlineEdit({ host, startLine, value, onChange, onResize, onD
     const s = input.selectionStart;
     const epos = input.selectionEnd;
     const lineStart = val.lastIndexOf('\n', s - 1) + 1;
-    const nl = val.indexOf('\n', epos);
+    let nl = val.indexOf('\n', epos);
+    // 选区恰好止于某行行首时，不把该行计入缩进范围
+    if (epos > lineStart && val[epos - 1] === '\n') nl = epos - 1;
     const blockEnd = nl === -1 ? val.length : nl;
     const lines = val.slice(lineStart, blockEnd).split('\n');
     let firstRemoved = 0, totalRemoved = 0;

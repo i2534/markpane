@@ -890,6 +890,7 @@ function enterBlockEdit(block) {
     setStatus('转换预览为只读，不能编辑', 'info');
     return false;
   }
+  closeHistoryMenu(); // 历史跳转会在编辑中丢未提交输入，进入编辑即关闭
   // 先记下目标块内容与位置，再结束旧会话——旧会话若冻结过会整篇重渲染并清空块表，
   // 传入的 block 可能成"孤儿"，必须在 finish 之后重新解析。
   const targetRaw = state.rawText.slice(block.start, block.end);
@@ -1014,6 +1015,7 @@ function finishBlockEdit({ cancelled = false, value } = {}) {
   virtualSource.setLines(state.rawText);
   DOM.sourceBody.scrollTop = srcTop; // 保持退出前的阅读位置
   virtualSource.refresh();
+  if (DOM.searchInput.value.trim()) performSearch(DOM.searchInput.value); // setLines 会清高亮，恢复搜索
 
   if (wasFrozen) {
     renderMarkdown(state.rawText, state.currentFileName, { restoreScroll: true });
