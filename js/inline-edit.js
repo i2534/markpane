@@ -126,33 +126,28 @@ export function openInlineEdit({ host, startLine, value, onChange, onResize, onD
     relayout();
     emitChange();
   });
-  /** Tab 缩进 / Shift+Tab 反缩进；阻止默认焦点移动（否则会 blur 退出编辑） */
+  /** Tab 按行缩进 / Shift+Tab 按行反缩进（对称）；阻止默认焦点移动（否则会 blur 退出编辑） */
   function applyTab(outdent) {
     const val = input.value;
     const s = input.selectionStart;
     const epos = input.selectionEnd;
-    if (!outdent && s === epos) {
-      input.value = val.slice(0, s) + '\t' + val.slice(s);
-      input.selectionStart = input.selectionEnd = s + 1;
-    } else {
-      const lineStart = val.lastIndexOf('\n', s - 1) + 1;
-      const nl = val.indexOf('\n', epos);
-      const blockEnd = nl === -1 ? val.length : nl;
-      const lines = val.slice(lineStart, blockEnd).split('\n');
-      let firstRemoved = 0, totalRemoved = 0;
-      const newSeg = lines.map((l, i) => {
-        if (!outdent) return '\t' + l;
-        const m = /^(\t| {1,2})/.exec(l);
-        const n = m ? m[0].length : 0;
-        if (i === 0) firstRemoved = n;
-        totalRemoved += n;
-        return l.slice(n);
-      }).join('\n');
-      input.value = val.slice(0, lineStart) + newSeg + val.slice(blockEnd);
-      const ns = Math.max(lineStart, s + (outdent ? -firstRemoved : 1));
-      input.selectionStart = ns;
-      input.selectionEnd = Math.max(ns, epos + (outdent ? -totalRemoved : lines.length));
-    }
+    const lineStart = val.lastIndexOf('\n', s - 1) + 1;
+    const nl = val.indexOf('\n', epos);
+    const blockEnd = nl === -1 ? val.length : nl;
+    const lines = val.slice(lineStart, blockEnd).split('\n');
+    let firstRemoved = 0, totalRemoved = 0;
+    const newSeg = lines.map((l, i) => {
+      if (!outdent) return '\t' + l;
+      const m = /^(\t| {1,2})/.exec(l);
+      const n = m ? m[0].length : 0;
+      if (i === 0) firstRemoved = n;
+      totalRemoved += n;
+      return l.slice(n);
+    }).join('\n');
+    input.value = val.slice(0, lineStart) + newSeg + val.slice(blockEnd);
+    const ns = Math.max(lineStart, s + (outdent ? -firstRemoved : 1));
+    input.selectionStart = ns;
+    input.selectionEnd = Math.max(ns, epos + (outdent ? -totalRemoved : lines.length));
     relayout();
     emitChange();
   }
