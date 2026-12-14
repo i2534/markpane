@@ -126,8 +126,8 @@ export function openInlineEdit({ host, startLine, value, onChange, onResize, onD
     relayout();
     emitChange();
   });
-  /** Tab 按行缩进 / Shift+Tab 按行反缩进（对称）；阻止默认焦点移动（否则会 blur 退出编辑） */
-  function applyTab(outdent) {
+  /** 对选区覆盖的行按行缩进/反缩进 */
+  function indentLines(outdent) {
     const val = input.value;
     const s = input.selectionStart;
     const epos = input.selectionEnd;
@@ -148,6 +148,32 @@ export function openInlineEdit({ host, startLine, value, onChange, onResize, onD
     const ns = Math.max(lineStart, s + (outdent ? -firstRemoved : 1));
     input.selectionStart = ns;
     input.selectionEnd = Math.max(ns, epos + (outdent ? -totalRemoved : lines.length));
+  }
+
+  /**
+   * Tab：光标处插入制表符（多行选区按行缩进）。
+   * Shift+Tab：优先删光标前的缩进字符（可撤销行中 Tab），否则按行反缩进。
+   * 阻止默认焦点移动（否则会 blur 退出编辑）。
+   */
+  function applyTab(outdent) {
+    const val = input.value;
+    const s = input.selectionStart;
+    const epos = input.selectionEnd;
+    if (!outdent && s === epos) {
+      input.value = val.slice(0, s) + '\t' + val.slice(s);
+      input.selectionStart = input.selectionEnd = s + 1;
+    } else if (outdent && s === epos) {
+      const m = /(\t| {1,2})$/.exec(val.slice(0, s));
+      if (m) {
+        const at = s - m[0].length;
+        input.value = val.slice(0, at) + val.slice(s);
+        input.selectionStart = input.selectionEnd = at;
+      } else {
+        indentLines(true);
+      }
+    } else {
+      indentLines(outdent);
+    }
     relayout();
     emitChange();
   }
