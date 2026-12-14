@@ -77,3 +77,11 @@ test('replaceBlock 不吞块尾行内空白', () => {
   const { text } = replaceBlock(doc, blocks, codeIdx, '    line1\n    line2   ');
   assert.ok(text.includes('    line2   \n'), '缩进代码行尾空格应保留');
 });
+
+test('replaceBlock 按新文本更新块类型', () => {
+  const doc = '段落甲\n\n尾\n';
+  const blocks = buildBlocks(doc);
+  assert.equal(blocks[0].type, 'paragraph');
+  const { blocks: next } = replaceBlock(doc, blocks, 0, '# 变成标题');
+  assert.equal(next[0].type, 'heading');
+});

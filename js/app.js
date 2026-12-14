@@ -15,7 +15,7 @@ import { convertToMarkdown, warmUpAnyDoc, isAnyDocEngineReady } from './anydoc-l
 import { registerServiceWorker, initFileHandling } from './pwa.js';
 import { buildBlocks, blockAtLine, replaceBlock, countRenderableTokens } from './blocks.js';
 import { openInlineEdit } from './inline-edit.js';
-import { detectBom, detectEol, encodeForWrite, saveToHandle } from './save.js';
+import { detectBom, detectEol, detectLineBreaks, encodeForWrite, saveToHandle } from './save.js';
 
 const state = {
   rawText: '',
@@ -52,6 +52,8 @@ const state = {
   savedText: '',
   fileEol: '\n',
   fileBom: false,
+  fileParts: null,          // 原始逐行内容（混合换行保留用）
+  fileBreaks: null,         // 原始逐行换行符
   lastStamp: '',
   saving: false,             // 正在写盘（watcher 据此推迟自写判定）
 };
@@ -393,6 +395,8 @@ function loadFile(file, opts = {}) {
       state.fileBom = detectBom(new Uint8Array(buffer));
       const decoded = new TextDecoder('utf-8').decode(buffer);
       state.fileEol = detectEol(decoded);
+      const lb = detectLineBreaks(decoded);
+      state.fileParts = lb.parts; state.fileBreaks = lb.breaks;
       await renderMarkdown(decoded, file.name);
       state.savedText = state.rawText;
       state.currentFileHandle = opts.handle || null;
@@ -492,16 +496,7 @@ function setupFileWatcher({ file, handle }) {
       // 自己刚保存的那次写入会被监听器当成"外部改动"，用指纹忽略
       const stamp = `${newFile.lastModified}:${newFile.size}`;
       if (stamp === state.lastStamp) return;
-      // 进行中的编辑会话（含防抖窗口内未应用的输入）视同有未保存改动
-      const editingDirty = state.editBlock && inlineEditor
-        && inlineEditor.getValue() !== state.editOriginal;
-      if (state.rawText !== state.savedText || editingDirty) {
-        const keepMine = window.confirm('文件已被外部修改。\n确定：保留我的改动（保存时覆盖）\n取消：重新加载磁盘内容（丢弃我的改动）');
-        if (keepMine) {
-          setStatus('文件已被外部修改，保存时会覆盖', 'warning');
-          return;
-        }
-      }
+      // 脏状态确认统一在 reloadFileDebounced 里做一次（避免双确认）
       // 与手动打开共享防抖：合并编辑器的连续保存
       // 转换预览（PDF/Office）走重新转换，普通文本走重新渲染
       if (state.isConvertedPreview) {
@@ -568,7 +563,7 @@ function freezeReason(block, raw) {
     const prevRaw = state.rawText.slice(prev.start, prev.end);
     if (countRenderableTokens(prevRaw + sep + raw) !== countRenderableTokens(prevRaw) + 1) return 'merge';
   }
-  if (/^\s{0,3}```mermaid/m.test(raw)) return 'mermaid';
+  if (/^\s{0,3}(```|~~~)mermaid/m.test(raw)) return 'mermaid';
   return null;
 }
 
@@ -580,7 +575,7 @@ function updateStatsIncremental(oldText, newText) {
 }
 
 function downloadCopy() {
-  const text = encodeForWrite(state.rawText, { eol: state.fileEol, bom: state.fileBom });
+  const text = encodeForWrite(state.rawText, { eol: state.fileEol, bom: state.fileBom, parts: state.fileParts, breaks: state.fileBreaks });
   const blob = new Blob([text], { type: 'text/markdown;charset=utf-8' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -629,6 +624,8 @@ async function saveCurrentFile() {
     const { size, lastModified } = await saveToHandle(handle, textToSave, {
       eol: state.fileEol,
       bom: state.fileBom,
+      parts: state.fileParts,
+      breaks: state.fileBreaks,
     });
     state.lastStamp = `${lastModified}:${size}`;
     state.savedText = textToSave;
@@ -1083,6 +1080,8 @@ const reloadFileDebounced = debounce(async (file) => {
     state.fileBom = detectBom(new Uint8Array(buffer));
     const decoded = new TextDecoder('utf-8').decode(buffer);
     state.fileEol = detectEol(decoded);
+    const lb = detectLineBreaks(decoded);
+    state.fileParts = lb.parts; state.fileBreaks = lb.breaks;
     await renderMarkdown(decoded, file.name, { restoreScroll: true });
     state.savedText = state.rawText;
     state.lastStamp = `${file.lastModified}:${file.size}`;

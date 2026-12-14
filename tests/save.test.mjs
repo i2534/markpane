@@ -27,3 +27,18 @@ test('只有被编辑的块改变时，除该块外字节不变（模拟）', ()
   const editedNormalized = 'a改\n\nb\n';
   assert.equal(encodeForWrite(editedNormalized, { eol: '\r\n', bom: false }), 'a改\r\n\r\nb\r\n');
 });
+
+test('detectEol 混合换行按多数派', async () => {
+  const { detectEol } = await import('../js/save.js');
+  assert.equal(detectEol('a\r\nb\r\nc\n'), '\r\n');
+  assert.equal(detectEol('a\nb\nc\r\n'), '\n');
+});
+
+test('encodeForWrite 逐行保留未改动行的原始换行（混合文件）', async () => {
+  const { detectLineBreaks, encodeForWrite } = await import('../js/save.js');
+  const original = 'a\r\nb\nc\n';              // 混合：CRLF, LF, LF
+  const { parts, breaks } = detectLineBreaks(original);
+  const edited = 'a改\nb\nc\n';                // 只改 a
+  const out = encodeForWrite(edited, { eol: '\r\n', parts, breaks });
+  assert.equal(out, 'a改\r\nb\nc\n');           // 改动行边界用多数派，未改动 b-c 保留 LF
+});

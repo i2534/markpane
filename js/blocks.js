@@ -130,8 +130,11 @@ export function replaceBlock(rawText, blocks, index, newText) {
   const newlineDelta = countNewlines(body, 0, body.length) - countNewlines(text, block.start, block.end);
 
   const nextBlocks = blocks.slice();
+  const newType = firstRenderableType(body) || block.type;
   nextBlocks[index] = {
     ...block,
+    type: newType,
+    editable: newType !== 'hr',
     end: block.start + body.length,
     lineEnd: block.lineStart + countNewlines(body, 0, Math.max(0, body.length - 1)),
   };
@@ -161,5 +164,17 @@ export function countRenderableTokens(text) {
     return marked.lexer(String(text ?? '')).filter((t) => !SKIP.has(t.type)).length;
   } catch (e) {
     return 0;
+  }
+}
+
+/** 首个可渲染 token 的类型（用于替换后更新块类型） */
+export function firstRenderableType(text) {
+  const marked = getMarked();
+  if (!marked) return null;
+  try {
+    const t = marked.lexer(String(text ?? '')).find((x) => !SKIP.has(x.type));
+    return t ? t.type : null;
+  } catch (e) {
+    return null;
   }
 }
