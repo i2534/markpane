@@ -461,12 +461,12 @@ git commit -m "test(edit): 片段编辑回归与真机验证"
 | I4 | Important | 段落改列表项与后列表合并→预览双 UL/块表漂移 | 新文本+分隔+邻块一起 lex，边界变化冻结 | 实测单 UL 3 项 |
 | I5 | Important | downloadCopy 更新 savedText→脏标记/关页保护消失、毒化保存基线 | 下载不更新 savedText | 实测下载后仍 ● |
 
-### 延期 Minor（parked，未修）
+### Minor M6-M9（已于 d8ed106 修复）
 
-- M6 `~~~mermaid` 编辑后图变回源码（freeze 正则只匹配 ```mermaid）
-- M7 外部改动脏状态双确认（handleChange 与 reloadFileDebounced 各弹一次）
-- M8 replaceBlock 保留旧 token type，段落改标题后历史标签仍「段落」
-- M9 detectEol 只看首换行，混合 CRLF/LF 文件按首行风格整体重写
+- M6 freeze 正则兼容 ~~~mermaid，编辑后图不再变回源码（实测 afterSvg=true）
+- M7 外部改动脏确认统一在 reloadFileDebounced 一处，去掉 watcher 重复 confirm
+- M8 replaceBlock 按新文本更新块 type（实测标签「修改标题」）
+- M9 混合 CRLF/LF 逐行保留未改动行原始换行；detectEol 改多数派（单测覆盖）
 
 ### 评审确认无问题
 
