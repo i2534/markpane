@@ -63,3 +63,17 @@ test('normalizeBlockText 去掉尾部空行', () => {
   assert.equal(normalizeBlockText('abc\n\n\n'), 'abc');
   assert.equal(normalizeBlockText('a\nb'), 'a\nb');
 });
+
+test('normalizeBlockText 保留末行行内尾随空白（硬换行/缩进代码）', () => {
+  assert.equal(normalizeBlockText('hello  \n'), 'hello  ');
+  assert.equal(normalizeBlockText('    line1\n    line2   '), '    line1\n    line2   ');
+  assert.equal(normalizeBlockText('a\n\n  \n'), 'a');
+});
+
+test('replaceBlock 不吞块尾行内空白', () => {
+  const doc = '# T\n\n    line1\n    line2   \n\n尾\n';
+  const blocks = buildBlocks(doc);
+  const codeIdx = blocks.findIndex((b) => b.type === 'code');
+  const { text } = replaceBlock(doc, blocks, codeIdx, '    line1\n    line2   ');
+  assert.ok(text.includes('    line2   \n'), '缩进代码行尾空格应保留');
+});

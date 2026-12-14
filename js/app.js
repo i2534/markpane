@@ -37,6 +37,7 @@ const state = {
   progressActive: false,     // 状态栏进行中（转换/读取）标记
   blocks: [],                // 源码块索引（按需构建）
   blocksStale: true,         // 需要重建块索引
+  blocksForText: '',         // 块索引对应的 rawText 指纹（防异步窗口用旧索引）
   statsLines: 0,
   statsChars: 0,
   editBlock: null,           // 正在编辑的块
@@ -550,7 +551,23 @@ function freezeReason(block, raw) {
   if (fences % 2 === 1) return 'fence';
   if (fences > 0 && block.type !== 'code') return 'fence';
   if (/^\s{0,3}<(div|details|section|table|figure|pre|script|style|iframe)\b/im.test(raw)) return 'html';
-  if (/\]\[|\[\^/.test(raw)) return 'ref';
+  // 快捷引用 [foo] / 脚注：单块解析拿不到全文定义；文档含定义时任何含 [ 的编辑都冻结
+  const hasDefs = /^\s{0,3}\[[^\]\n]+\]:/m.test(state.rawText) || /\[\^/.test(state.rawText);
+  if (/\]\[|\[\^/.test(raw) || (hasDefs && raw.includes('['))) return 'ref';
+  // 与邻块合并/边界变化：新文本+分隔+邻块一起 lex，token 数不符即冻结
+  const idx = state.blocks.indexOf(block);
+  const next = state.blocks[idx + 1];
+  if (next) {
+    const sep = state.rawText.slice(block.end, next.start);
+    const nextRaw = state.rawText.slice(next.start, next.end);
+    if (countRenderableTokens(raw + sep + nextRaw) !== 1 + countRenderableTokens(nextRaw)) return 'merge';
+  }
+  const prev = state.blocks[idx - 1];
+  if (prev) {
+    const sep = state.rawText.slice(prev.end, block.start);
+    const prevRaw = state.rawText.slice(prev.start, prev.end);
+    if (countRenderableTokens(prevRaw + sep + raw) !== countRenderableTokens(prevRaw) + 1) return 'merge';
+  }
   if (/^\s{0,3}```mermaid/m.test(raw)) return 'mermaid';
   return null;
 }
@@ -573,7 +590,7 @@ function downloadCopy() {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
-  state.savedText = state.rawText;
+  // 不更新 savedText：原文件并未写盘，保持 dirty 与关页保护，避免毒化保存基线
   updateDirtyIndicator();
   setStatus('已下载副本（当前文件没有写入权限）', 'warning');
 }
@@ -1025,9 +1042,10 @@ function finishBlockEdit({ cancelled = false, value } = {}) {
 
 /** 按需构建块索引，并在对齐成立时绑定预览元素 */
 function ensureBlocks() {
-  if (!state.blocksStale && state.blocks.length > 0) return state.blocks;
+  if (!state.blocksStale && state.blocks.length > 0 && state.blocksForText === state.rawText) return state.blocks;
   state.blocks = buildBlocks(state.rawText);
   state.blocksStale = false;
+  state.blocksForText = state.rawText;
   if (state.blocks.length > 0 && state.blocks.length === state.lineMappings.length) {
     let aligned = true;
     for (let i = 0; i < state.blocks.length; i += 1) {
@@ -1605,6 +1623,11 @@ async function renderMarkdown(text, name, opts = {}) {
   state.rawText = String(text).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   text = state.rawText;
   const textAtStart = text;
+  // 同步使块索引失效：mermaid 异步窗口内 rawText 已是新文本，
+  // 若块索引仍旧值，进入编辑会按旧偏移切新文本→改坏文件
+  state.blocks = [];
+  state.blocksStale = true;
+  state.blocksForText = '';
   state.currentFileName = name || '未命名.md';
   showLoading(true);
   try {

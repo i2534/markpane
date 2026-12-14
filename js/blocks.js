@@ -99,12 +99,13 @@ export function blockAtLine(blocks, line) {
 }
 
 /**
- * 去掉块内容的尾部空白/空行（块间分隔由系统持有，不写进块内容）。
+ * 去掉块内容的尾部空行（块间分隔由系统持有），但保留末行行内尾随空白
+ * （硬换行两空格、缩进代码行尾空格等不能被吞）。
  * @param {string} text
  * @returns {string}
  */
 export function normalizeBlockText(text) {
-  return String(text ?? '').replace(/\s+$/, '');
+  return String(text ?? '').replace(/(?:\n[ \t]*)+$/, '');
 }
 
 /**
