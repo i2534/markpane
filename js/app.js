@@ -862,9 +862,11 @@ function openHistoryMenu() {
   const m = DOM.historyMenu;
   if (!m || !DOM.historyBtn) return;
   renderHistoryMenu();
-  const r = DOM.historyBtn.getBoundingClientRect();
-  m.style.left = `${Math.max(8, Math.min(r.left, window.innerWidth - 280))}px`;
-  m.style.top = `${r.bottom + 6}px`;
+  const btnRect = DOM.historyBtn.getBoundingClientRect();
+  const anchor = DOM.historyBtn.closest('.panel-header') || DOM.historyBtn;
+  const r = anchor.getBoundingClientRect();
+  m.style.left = `${Math.max(8, Math.min(btnRect.left, window.innerWidth - 280))}px`;
+  m.style.top = `${r.bottom + 4}px`;
   m.hidden = false;
   historyMenuOpen = true;
 }
@@ -1989,7 +1991,7 @@ function bindEvents() {
     DOM.copyHtmlBtn.textContent = '✅ 已导出';
     DOM.copyHtmlBtn.classList.add('copied');
     setTimeout(() => {
-      DOM.copyHtmlBtn.textContent = '📥 导出 HTML';
+      DOM.copyHtmlBtn.textContent = '📥 导出';
       DOM.copyHtmlBtn.classList.remove('copied');
     }, 2000);
   });

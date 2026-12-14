@@ -190,6 +190,16 @@ body {
   border-color: var(--border);
   color: var(--text-secondary);
 }
+/* 源码头部的撤销/重做/历史紧凑按钮组（与「编辑中」同栏） */
+.edit-actions { display: inline-flex; gap: 4px; align-items: center; }
+.icon-btn { padding: 2px 6px; font-size: 13px; line-height: 1.4; }
+/* 面板头栏单行不折行：标题/徽标/按钮组不缩，搜索框弹性收缩 */
+.panel-header { flex-wrap: nowrap; }
+.panel-header > span, .panel-header .badge, .panel-header .edit-actions { white-space: nowrap; flex-shrink: 0; }
+.panel-header .search-box { flex: 1 1 40px; min-width: 40px; margin-left: 0; }
+.panel-header .search-input { width: 100%; min-width: 0; }
+.panel-header .toolbar { flex-shrink: 0; margin-left: 0; }
+.panel-header .copy-btn { white-space: nowrap; }
 /* 编辑历史下拉菜单 */
 .history-menu {
   position: fixed;
@@ -358,7 +368,7 @@ body {
   border-bottom: 1px solid var(--border);
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex-shrink: 0;
 }
 .panel-header .badge {
