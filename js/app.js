@@ -66,6 +66,8 @@ const DOM = {
   editBadge: document.getElementById('editBadge'),
   undoBtn: document.getElementById('undoBtn'),
   redoBtn: document.getElementById('redoBtn'),
+  historyBtn: document.getElementById('historyBtn'),
+  historyMenu: document.getElementById('historyMenu'),
   fileName: document.getElementById('fileName'),
   tocItems: document.getElementById('tocItems'),
   toc: document.getElementById('toc'),
@@ -534,6 +536,7 @@ const PREVIEW_DEBOUNCE_MS = 200;
 let inlineEditor = null;
 let blockPreviewTimer = null;
 let renderGeneration = 0;    // renderMarkdown 重入保护
+let historyMenuOpen = false;
 
 function countCharsOf(text) {
   return String(text).replace(/\s+/g, '').length;
@@ -750,28 +753,125 @@ function discardEditSession() {
 
 function trimStack(stack) {
   while (stack.length > 20) stack.shift();
-  let total = stack.reduce((n, t) => n + t.length, 0);
+  let total = stack.reduce((n, t) => n + t.text.length, 0);
   while (stack.length > 1 && total > 8 * 1024 * 1024) {
-    total -= stack.shift().length;
+    total -= stack.shift().text.length;
   }
 }
 
-function pushUndoSnapshot(text) {
-  state.undoStack.push(text);
+function pushUndoSnapshot(text, label) {
+  state.undoStack.push({ text, label: label || '编辑', ts: Date.now() });
   trimStack(state.undoStack);
   state.redoStack.length = 0; // 新提交使 redo 分支失效
 }
 
-function pushRedoSnapshot(text) {
-  state.redoStack.push(text);
+function pushRedoSnapshot(text, label) {
+  state.redoStack.push({ text, label: label || '编辑', ts: Date.now() });
   trimStack(state.redoStack);
 }
 
-/** 同步撤销/重做按钮可用态；编辑中禁用，避免误丢未提交输入 */
+const BLOCK_TYPE_NAMES = {
+  heading: '标题', paragraph: '段落', list: '列表', code: '代码',
+  table: '表格', blockquote: '引用', hr: '分隔线', html: 'HTML',
+};
+
+/** 历史菜单条目的人类可读标签 */
+function editLabel(block, newText) {
+  const type = BLOCK_TYPE_NAMES[block?.type] || '块';
+  const snippet = String(newText || '').trim().replace(/\s+/g, ' ').slice(0, 14);
+  return `${type} · 行${block?.lineStart ?? '?'}${snippet ? ' · ' + snippet : ''}`;
+}
+
+/** 同步撤销/重做/历史按钮可用态；编辑中禁用，避免误丢未提交输入 */
 function updateUndoRedoUI() {
   const editing = Boolean(state.editBlock);
   if (DOM.undoBtn) DOM.undoBtn.disabled = editing || !state.undoStack.length;
   if (DOM.redoBtn) DOM.redoBtn.disabled = editing || !state.redoStack.length;
+  if (DOM.historyBtn) DOM.historyBtn.disabled = editing || (!state.undoStack.length && !state.redoStack.length);
+  if (historyMenuOpen) renderHistoryMenu();
+}
+
+/** 一次性撤销 n 步（单遍重渲染），途经状态压入 redo */
+function jumpUndo(n) {
+  n = Math.min(n, state.undoStack.length);
+  if (!n) { setStatus('没有可撤销的编辑', 'info'); return; }
+  const srcTop = DOM.sourceBody.scrollTop;
+  const rndTop = DOM.renderBody.scrollTop;
+  let cur = state.rawText;
+  for (let i = 0; i < n; i++) {
+    const top = state.undoStack[state.undoStack.length - 1];
+    pushRedoSnapshot(cur, top.label);
+    cur = state.undoStack.pop().text;
+  }
+  state.rawText = cur;
+  state.sourceScrollTop = srcTop; state.renderScrollTop = rndTop;
+  renderMarkdown(state.rawText, state.currentFileName, { restoreScroll: true });
+  updateDirtyIndicator();
+  updateUndoRedoUI();
+  setStatus(`已撤销 ${n} 步`, 'info');
+}
+
+/** 一次性重做 n 步（单遍重渲染），途经状态压入 undo（不清 redo） */
+function jumpRedo(n) {
+  n = Math.min(n, state.redoStack.length);
+  if (!n) { setStatus('没有可重做的编辑', 'info'); return; }
+  const srcTop = DOM.sourceBody.scrollTop;
+  const rndTop = DOM.renderBody.scrollTop;
+  let cur = state.rawText;
+  for (let i = 0; i < n; i++) {
+    const top = state.redoStack[state.redoStack.length - 1];
+    state.undoStack.push({ text: cur, label: top.label, ts: Date.now() });
+    trimStack(state.undoStack);
+    cur = state.redoStack.pop().text;
+  }
+  state.rawText = cur;
+  state.sourceScrollTop = srcTop; state.renderScrollTop = rndTop;
+  renderMarkdown(state.rawText, state.currentFileName, { restoreScroll: true });
+  updateDirtyIndicator();
+  updateUndoRedoUI();
+  setStatus(`已重做 ${n} 步`, 'info');
+}
+
+function fmtHistoryTime(ts) {
+  return new Date(ts).toLocaleTimeString('zh-CN', { hour12: false });
+}
+
+/** 渲染历史下拉：可重做 / 可撤销 两段，条目点击跳转到对应步 */
+function renderHistoryMenu() {
+  const m = DOM.historyMenu;
+  if (!m) return;
+  let html = '';
+  const section = (title, stack, kind) => {
+    if (!stack.length) return '';
+    let s = `<div class="history-section">${title}</div>`;
+    for (let i = stack.length - 1; i >= 0; i--) {
+      const e = stack[i];
+      const steps = stack.length - i;
+      s += `<button type="button" class="history-item" data-kind="${kind}" data-steps="${steps}">` +
+        `<span class="history-label">${escapeHtml(e.label)}</span>` +
+        `<span class="history-time">${fmtHistoryTime(e.ts)}</span></button>`;
+    }
+    return s;
+  };
+  html += section('可重做', state.redoStack, 'redo');
+  html += section('可撤销', state.undoStack, 'undo');
+  m.innerHTML = html || '<div class="history-empty">暂无编辑历史</div>';
+}
+
+function openHistoryMenu() {
+  const m = DOM.historyMenu;
+  if (!m || !DOM.historyBtn) return;
+  renderHistoryMenu();
+  const r = DOM.historyBtn.getBoundingClientRect();
+  m.style.left = `${Math.max(8, Math.min(r.left, window.innerWidth - 280))}px`;
+  m.style.top = `${r.bottom + 6}px`;
+  m.hidden = false;
+  historyMenuOpen = true;
+}
+
+function closeHistoryMenu() {
+  if (DOM.historyMenu) DOM.historyMenu.hidden = true;
+  historyMenuOpen = false;
 }
 
 function enterBlockEdit(block) {
@@ -838,6 +938,11 @@ function finishBlockEdit({ cancelled = false, value } = {}) {
     ? value
     : (inlineEditor ? inlineEditor.getValue() : state.editOriginal);
   const snapshot = state.editSnapshot;
+  // 记录退出前的阅读位置，退出后恢复，避免定位跳变
+  const srcTop = DOM.sourceBody.scrollTop;
+  const rndTop = DOM.renderBody.scrollTop;
+  state.sourceScrollTop = srcTop;
+  state.renderScrollTop = rndTop;
 
   if (blockPreviewTimer) {
     clearTimeout(blockPreviewTimer);
@@ -874,7 +979,7 @@ function finishBlockEdit({ cancelled = false, value } = {}) {
     const nextStart = state.blocks[index + 1]
       ? state.blocks[index + 1].start
       : state.rawText.length;
-    pushUndoSnapshot(snapshot);
+    pushUndoSnapshot(snapshot, editLabel(block, ''));
     discardEditSession();
     state.rawText = state.rawText.slice(0, block.start) + state.rawText.slice(nextStart);
     renderMarkdown(state.rawText, state.currentFileName, { restoreScroll: true });
@@ -894,12 +999,10 @@ function finishBlockEdit({ cancelled = false, value } = {}) {
   // wasFrozen 必须在终值应用之后判定：终值本身可能触发冻结（落单围栏/拆块等）
   const wasFrozen = state.editFreezeEver || Boolean(state.editFreeze);
   // 无实际改动的提交不入撤销栈，避免空操作浪费一步撤销
-  if (snapshot !== state.rawText) pushUndoSnapshot(snapshot);
-  const anchorIndex = state.blocks.findIndex((b) => b.start === block.start);
+  if (snapshot !== state.rawText) pushUndoSnapshot(snapshot, editLabel(block, finalValue));
   discardEditSession();
   virtualSource.setLines(state.rawText);
-  const anchor = state.blocks[anchorIndex >= 0 ? anchorIndex : 0] || block;
-  DOM.sourceBody.scrollTop = Math.max(0, (anchor.lineStart - 1) * CONFIG.SOURCE_LINE_HEIGHT - 40);
+  DOM.sourceBody.scrollTop = srcTop; // 保持退出前的阅读位置
   virtualSource.refresh();
 
   if (wasFrozen) {
@@ -928,35 +1031,9 @@ function ensureBlocks() {
   return state.blocks;
 }
 
-function undoBlockEdit() {
-  if (!state.undoStack.length) {
-    setStatus('没有可撤销的编辑', 'info');
-    return;
-  }
-  pushRedoSnapshot(state.rawText);
-  const snapshot = state.undoStack.pop();
-  state.rawText = snapshot;
-  renderMarkdown(state.rawText, state.currentFileName, { restoreScroll: true });
-  updateDirtyIndicator();
-  updateUndoRedoUI();
-  setStatus('已撤销上一次块编辑', 'info');
-}
+function undoBlockEdit() { jumpUndo(1); }
 
-function redoBlockEdit() {
-  if (!state.redoStack.length) {
-    setStatus('没有可重做的编辑', 'info');
-    return;
-  }
-  // 直接压 undo 栈（不能用 pushUndoSnapshot，那会清空 redo）
-  state.undoStack.push(state.rawText);
-  trimStack(state.undoStack);
-  const snapshot = state.redoStack.pop();
-  state.rawText = snapshot;
-  renderMarkdown(state.rawText, state.currentFileName, { restoreScroll: true });
-  updateDirtyIndicator();
-  updateUndoRedoUI();
-  setStatus('已重做上一次块编辑', 'info');
-}
+function redoBlockEdit() { jumpRedo(1); }
 
 const reloadFileDebounced = debounce(async (file) => {
   if (!file) return;
@@ -1874,6 +1951,22 @@ function bindEvents() {
 
   DOM.undoBtn.addEventListener('click', () => undoBlockEdit());
   DOM.redoBtn.addEventListener('click', () => redoBlockEdit());
+  DOM.historyBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (historyMenuOpen) closeHistoryMenu(); else openHistoryMenu();
+  });
+  DOM.historyMenu.addEventListener('click', (e) => {
+    const item = e.target.closest('.history-item');
+    if (!item) return;
+    const steps = Number(item.dataset.steps) || 1;
+    if (item.dataset.kind === 'undo') jumpUndo(steps); else jumpRedo(steps);
+    closeHistoryMenu();
+  });
+  document.addEventListener('click', (e) => {
+    if (historyMenuOpen && !DOM.historyMenu.contains(e.target) && !DOM.historyBtn.contains(e.target)) {
+      closeHistoryMenu();
+    }
+  });
 
   DOM.copyBtn.addEventListener('click', () => {
     if (!state.rawText) { setStatus('没有可复制的内容', 'warning'); return; }
@@ -1958,6 +2051,10 @@ function bindEvents() {
   }, 200));
 
   document.addEventListener('keydown', (e) => {
+    if (historyMenuOpen && e.key === 'Escape') {
+      closeHistoryMenu();
+      return;
+    }
     if (DOM.lightbox.classList.contains('show') && e.key === 'Escape') {
       closeLightbox();
       return;
