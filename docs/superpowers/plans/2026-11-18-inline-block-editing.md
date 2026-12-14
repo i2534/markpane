@@ -448,3 +448,26 @@ git commit -m "test(edit): 片段编辑回归与真机验证"
 **真机新增修复**：`54e226e` 自写识别推迟复核改用 `handle.getFile()` 新鲜快照（此前复用写入中途的过期快照导致误判外部改动 + 重载失败）。
 
 **验证边界**：合成 `dispatchEvent` 不带用户激活，首次保存的 `requestPermission` 弹窗须用真实按键（CDP `Input.dispatchKeyEvent`）触发——已用真实 Ctrl+S + UIA 点击「保存更改」走通完整真实用户路径。
+
+## 第二阶段对抗评审（2026-12-14，fresh subagent）与修复
+
+评审 HEAD=1162bf6，报 1 Critical + 4 Important + 4 Minor。Critical/Important 一轮修复（`d165b62`），均浏览器/单测验证：
+
+| # | 级别 | 问题 | 修复 | 验证 |
+|---|---|---|---|---|
+| C1 | Critical | mermaid 异步窗口内块索引/源码视图滞后于 rawText，进入编辑按旧偏移切新文本→改坏/删错块 | 块索引失效提前到 rawText 更新时（同步）；ensureBlocks 加 rawText 指纹 | 实测窗口内双击编辑值=正确片段 |
+| I2 | Important | normalize 吞末行行内尾随空白（硬换行/缩进代码） | 只剥尾部空行 | 单测 14/14 |
+| I3 | Important | 快捷引用 [foo] 编辑后预览永久字面 | 含定义时含 [ 编辑冻结→整篇恢复链接 | 实测 hasLink=true |
+| I4 | Important | 段落改列表项与后列表合并→预览双 UL/块表漂移 | 新文本+分隔+邻块一起 lex，边界变化冻结 | 实测单 UL 3 项 |
+| I5 | Important | downloadCopy 更新 savedText→脏标记/关页保护消失、毒化保存基线 | 下载不更新 savedText | 实测下载后仍 ● |
+
+### 延期 Minor（parked，未修）
+
+- M6 `~~~mermaid` 编辑后图变回源码（freeze 正则只匹配 ```mermaid）
+- M7 外部改动脏状态双确认（handleChange 与 reloadFileDebounced 各弹一次）
+- M8 replaceBlock 保留旧 token type，段落改标题后历史标签仍「段落」
+- M9 detectEol 只看首换行，混合 CRLF/LF 文件按首行风格整体重写
+
+### 评审确认无问题
+
+单块编辑后续偏移/行号无漂移；EOF 尾换行/BOM/CRLF 保真；hr 对齐；几何 22px/44px 一致；undo/redo n 步双栈顺序；Esc/提交终值/删除 index<0 回退；写失败 abort；Tab 选区数学。
