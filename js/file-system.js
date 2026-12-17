@@ -125,6 +125,7 @@ export function createFileWatcher({ handle, getFile, onChange, onError = () => {
       pending = true;
       try {
         const file = await getFile();
+        if (stopped) return;
         if (file) onChange(file);
       } catch (e) {
         onError(e);
@@ -153,6 +154,7 @@ export function createFileWatcher({ handle, getFile, onChange, onError = () => {
     if (stopped) return;
     try {
       const file = await getFile();
+      if (stopped) return;
       if (!file) return;
       const key = `${file.lastModified}:${file.size}`;
       if (lastModified !== null && key !== lastModified) onChange(file);

@@ -1,5 +1,5 @@
-import { countNewlines } from './utils.js';
 import { libReady } from './deps.js';
+import { buildBlocks } from './blocks.js';
 
 export function getTopLevelBlockElements(container) {
   const topTags = new Set(['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'blockquote', 'pre', 'ul', 'ol', 'table', 'hr']);
@@ -45,74 +45,33 @@ export function tokenMatchesDom(block, tag) {
 }
 
 /**
- * 用 marked.lexer + 游标累加行号锚定块起止行（避免反复全量扫字符串）
+ * 用统一的词法块扫描（blocks.js 的 buildBlocks）得到块列表，
+ * 与片段编辑共用同一份块边界/行号定义，避免两套游标扫描漂移。
+ * marked 未就绪或 marked.lexer 抛错时返回 null，由调用方回退模糊映射。
  */
 export function extractLexerBlocks(text) {
-  if (!libReady.marked || typeof marked.lexer !== 'function') return null;
+  if (!libReady.marked || typeof marked === 'undefined' || !marked || typeof marked.lexer !== 'function') {
+    return null;
+  }
 
-  let tokens;
+  const source = String(text ?? '');
+  let blocks;
   try {
-    tokens = marked.lexer(text);
+    blocks = buildBlocks(source);
   } catch (e) {
     console.warn('marked.lexer 失败，回退模糊映射:', e);
     return null;
   }
 
-  const SKIP = new Set(['space', 'def', 'html']);
-  const blocks = [];
-  let cursor = 0;
-  let line = 1;
-
-  const advanceCursor = (next) => {
-    const to = Math.min(Math.max(next, cursor), text.length);
-    line += countNewlines(text, cursor, to);
-    cursor = to;
-  };
-
-  for (let t = 0; t < tokens.length; t++) {
-    const token = tokens[t];
-    if (SKIP.has(token.type)) {
-      if (token.raw) {
-        const skipIdx = text.indexOf(token.raw, cursor);
-        if (skipIdx !== -1) {
-          advanceCursor(skipIdx);
-          advanceCursor(skipIdx + token.raw.length);
-        } else {
-          advanceCursor(cursor + token.raw.length);
-        }
-      }
-      continue;
+  // buildBlocks 内部会吞掉 marked.lexer 异常并返回 []；仅在空结果时复核一次，
+  // 区分“文档确实没有可渲染块”与“词法解析抛错”，后者按约定返回 null。
+  if (blocks.length === 0 && source) {
+    try {
+      marked.lexer(source);
+    } catch (e) {
+      console.warn('marked.lexer 失败，回退模糊映射:', e);
+      return null;
     }
-    if (!token.raw) continue;
-
-    let idx = text.indexOf(token.raw, cursor);
-    if (idx === -1) {
-      const startLine = line;
-      const endPos = Math.min(text.length, cursor + token.raw.length);
-      const endLine = startLine + countNewlines(text, cursor, Math.max(cursor, endPos - 1));
-      blocks.push({
-        type: token.type,
-        depth: token.depth || 0,
-        ordered: !!token.ordered,
-        sourceLine: startLine,
-        sourceEndLine: Math.max(startLine, endLine),
-      });
-      advanceCursor(endPos);
-      continue;
-    }
-
-    advanceCursor(idx);
-    const sourceLine = line;
-    const endPos = idx + token.raw.length;
-    const sourceEndLine = sourceLine + countNewlines(text, idx, Math.max(idx, endPos - 1));
-    blocks.push({
-      type: token.type,
-      depth: token.depth || 0,
-      ordered: !!token.ordered,
-      sourceLine,
-      sourceEndLine,
-    });
-    advanceCursor(endPos);
   }
 
   return blocks;

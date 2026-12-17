@@ -18,7 +18,9 @@ export function createVirtualSource({ sourceBody, sourceCode, sourceEmpty }) {
   let windowEl = null;
   let scrollBound = false;
   let raf = 0;
-  let editRange = null;   // { lineStart, lineEnd, visualRows }（visualRows 为软换行后的视觉行数）
+  // { lineStart, lineEnd, visualRows, logicalLines }
+  // visualRows 为软换行后的视觉行数，logicalLines 为编辑后的逻辑行数
+  let editRange = null;
   let editorHost = null;
 
   function ensureDom() {
@@ -45,17 +47,24 @@ export function createVirtualSource({ sourceBody, sourceCode, sourceEmpty }) {
     editorHost.style.height = `${Math.max(1, editRange.visualRows) * LH}px`;
   }
 
-  /** 块软换行多出来的视觉行数（相对其逻辑行数） */
-  function extraRows() {
-    if (!editRange) return 0;
-    const logical = editRange.lineEnd - editRange.lineStart + 1;
-    return Math.max(0, editRange.visualRows - logical);
+  /** 被编辑块在原始文档中的逻辑行跨度 */
+  function origSpan() {
+    return editRange ? editRange.lineEnd - editRange.lineStart + 1 : 0;
   }
 
-  /** 第 num（1 基）逻辑行顶部的纵向偏移；块之后的行整体下移 extra */
+  /** 视觉行数相对原始跨度的差值（可正可负：增行/软换行增高，删行收缩） */
+  function visualDelta() {
+    return editRange ? editRange.visualRows - origSpan() : 0;
+  }
+
+  /** 逻辑行数相对原始跨度的差值（可正可负），用于计算下方行显示行号 */
+  function logicalDelta() {
+    return editRange ? editRange.logicalLines - origSpan() : 0;
+  }
+
+  /** 第 num（1 基）逻辑行顶部的纵向偏移；块之后的行整体平移 visualDelta */
   function offsetFor(num) {
-    const extra = extraRows() * LH;
-    return (num - 1) * LH + (editRange && num > editRange.lineEnd ? extra : 0);
+    return (num - 1 + (editRange && num > editRange.lineEnd ? visualDelta() : 0)) * LH;
   }
 
   function isHiddenLine(num) {
@@ -65,17 +74,23 @@ export function createVirtualSource({ sourceBody, sourceCode, sourceEmpty }) {
   }
 
   function totalHeight() {
-    return Math.max(LH, lines.length * LH + extraRows() * LH);
+    return Math.max(LH, (lines.length + visualDelta()) * LH);
   }
 
-  /** 二分找顶部偏移 <= y 的最大逻辑行号 */
+  /** 按分段几何找 y 偏移对应的逻辑行号（块内统一命中块首行） */
   function lineAtOffset(y) {
-    let lo = 1, hi = lines.length, ans = 1;
-    while (lo <= hi) {
-      const mid = (lo + hi) >> 1;
-      if (offsetFor(mid) <= y) { ans = mid; lo = mid + 1; } else { hi = mid - 1; }
+    if (!lines.length) return 1;
+    const yy = Math.max(0, y);
+    if (!editRange) {
+      return Math.max(1, Math.min(lines.length, Math.floor(yy / LH) + 1));
     }
-    return ans;
+    const edTop = (editRange.lineStart - 1) * LH;
+    const edBottom = edTop + editRange.visualRows * LH;
+    if (y < edTop) {
+      return Math.max(1, Math.min(editRange.lineStart - 1, Math.floor(yy / LH) + 1));
+    }
+    if (y < edBottom) return editRange.lineStart;
+    return Math.min(lines.length, editRange.lineEnd + 1 + Math.floor((y - edBottom) / LH));
   }
 
   function paint() {
@@ -87,7 +102,7 @@ export function createVirtualSource({ sourceBody, sourceCode, sourceEmpty }) {
     if (editRange && start + 1 > editRange.lineStart && start + 1 <= editRange.lineEnd) {
       start = editRange.lineStart - 1;
     }
-    const count = Math.ceil(viewH / LH) + OVERSCAN * 2 + extraRows();
+    const count = Math.ceil(viewH / LH) + OVERSCAN * 2 + Math.max(0, visualDelta()) + origSpan();
     const end = Math.min(lines.length, start + count);
 
     sourceCode.style.height = `${totalHeight()}px`;
@@ -109,8 +124,10 @@ export function createVirtualSource({ sourceBody, sourceCode, sourceEmpty }) {
         searchMatches.has(num) ? 'search-match' : '',
       ].filter(Boolean).join(' ');
       const escaped = escapeHtml(lines[i]);
-      html += `<div class="${cls}" data-line="${num}" style="height:${LH}px">` +
-        `<span class="source-line-num">${num}</span>` +
+      const isAfterEdit = Boolean(editRange) && num > editRange.lineEnd;
+      const displayLine = isAfterEdit ? num + logicalDelta() : num;
+      html += `<div class="${cls}" data-line="${num}" data-display-line="${displayLine}" style="height:${LH}px">` +
+        `<span class="source-line-num">${displayLine}</span>` +
         `<span class="source-line-code">${escaped || '&nbsp;'}</span></div>`;
     }
     windowEl.innerHTML = html;
@@ -173,25 +190,28 @@ export function createVirtualSource({ sourceBody, sourceCode, sourceEmpty }) {
     },
     /**
      * 把某块所在的逻辑行空出来（整块占位撑出软换行视觉高度），并返回编辑器容器。
-     * @param {{lineStart: number, lineEnd: number, visualRows: number}} range
+     * @param {{lineStart: number, lineEnd: number, visualRows: number, logicalLines?: number}} range
      * @returns {HTMLElement}
      */
-    setEditRange({ lineStart, lineEnd, visualRows }) {
+    setEditRange({ lineStart, lineEnd, visualRows, logicalLines }) {
       const ls = Math.max(1, lineStart);
+      const le = Math.max(ls, lineEnd);
       editRange = {
         lineStart: ls,
-        lineEnd: Math.max(ls, lineEnd),
+        lineEnd: le,
         visualRows: Math.max(1, visualRows),
+        logicalLines: logicalLines == null ? le - ls + 1 : Math.max(1, logicalLines),
       };
       ensureEditorHost();
       layoutEditorHost();
       paint();
       return editorHost;
     },
-    /** 编辑器软换行高度变化时更新占位视觉行数 */
-    updateEditRange({ visualRows }) {
+    /** 编辑器软换行/增删行变化时更新占位视觉行数；未传 logicalLines 时保留原值 */
+    updateEditRange({ visualRows, logicalLines }) {
       if (!editRange) return;
       editRange.visualRows = Math.max(1, visualRows);
+      if (logicalLines != null) editRange.logicalLines = Math.max(1, logicalLines);
       layoutEditorHost();
       paint();
     },

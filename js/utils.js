@@ -1,9 +1,14 @@
 export function debounce(fn, delay) {
   let timer;
-  return function (...args) {
+  function fnWrapper(...args) {
     clearTimeout(timer);
     timer = setTimeout(() => fn.apply(this, args), delay);
+  }
+  fnWrapper.cancel = () => {
+    clearTimeout(timer);
+    timer = null;
   };
+  return fnWrapper;
 }
 
 export function escapeHtml(str) {

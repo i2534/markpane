@@ -9,6 +9,9 @@
  * 过滤规则与 js/mapping.js 保持一致：跳过 space / def / html；
  * **保留 hr**，因为预览顶层元素集合包含 hr，块与元素按下标对齐才不会错位，
  * hr 通过 editable=false 禁止编辑。
+ *
+ * 块区间 [start, end) 已剥离尾随换行（块间分隔/块尾换行归入块后分隔区），
+ * 因此 rawText.slice(start, end) 的行数恒等于 lineEnd - lineStart + 1。
  */
 
 import { countNewlines } from './utils.js';
@@ -23,11 +26,16 @@ function getMarked() {
 /**
  * @typedef {object} Block
  * @property {string} type      token 类型（heading/paragraph/list/code/table/blockquote/hr…）
+ * @property {number} depth     token.depth || 0（标题层级等）
+ * @property {boolean} ordered  是否有序列表
  * @property {number} start     块内容起始字符下标（含）
- * @property {number} end       块内容结束字符下标（不含），通常含尾随换行
+ * @property {number} end       块内容结束字符下标（不含），已剥离尾随换行
  * @property {number} lineStart 起始行号（1 基）
  * @property {number} lineEnd   结束行号（1 基）
+ * @property {number} sourceLine    源码起始行号（与 lineStart 同步）
+ * @property {number} sourceEndLine 源码结束行号（与 lineEnd 同步）
  * @property {boolean} editable 是否允许进入编辑
+ * @property {Element|null} element 绑定的预览顶层元素（初始为 null）
  */
 
 /**
@@ -56,29 +64,42 @@ export function buildBlocks(rawText) {
     if (!token || !token.raw) continue;
     const idx = text.indexOf(token.raw, cursor);
     const start = idx === -1 ? cursor : idx;
-    const end = Math.min(text.length, start + token.raw.length);
+    const rawEnd = Math.min(text.length, start + token.raw.length);
 
     // [cursor, start) 之间的内容（通常为空）也要计入行号
     line += countNewlines(text, cursor, start);
 
     if (SKIP.has(token.type)) {
-      line += countNewlines(text, start, end);
-      cursor = end;
+      line += countNewlines(text, start, rawEnd);
+      cursor = rawEnd;
       continue;
     }
 
-    const spanNewlines = countNewlines(text, start, Math.max(start, end - 1));
+    // 剥离块尾换行：紧邻无空行的块（如 `# H1\nPara\n`）的 token.raw 末尾带 '\n'，
+    // 该换行属于块间分隔，必须留在块区间之外，避免编辑器多出空行且行号与下一块重叠。
+    let end = rawEnd;
+    while (end > start && text.charCodeAt(end - 1) === 10) end -= 1;
+
+    const lineStart = line;
+    const lineEnd = lineStart + countNewlines(text, start, end);
+
     blocks.push({
       type: token.type,
+      depth: token.depth || 0,
+      ordered: !!token.ordered,
       start,
       end,
-      lineStart: line,
-      lineEnd: line + spanNewlines,
+      lineStart,
+      lineEnd,
+      sourceLine: lineStart,
+      sourceEndLine: lineEnd,
       editable: token.type !== 'hr',
+      element: null,
     });
 
-    line += countNewlines(text, start, end);
-    cursor = end;
+    // 游标仍推进到 rawEnd，后续块行号按原文继续累计
+    line += countNewlines(text, start, rawEnd);
+    cursor = rawEnd;
   }
 
   return blocks;
@@ -110,7 +131,8 @@ export function normalizeBlockText(text) {
 
 /**
  * 用 newText 替换第 index 个块，并修正后续块的偏移与行号。
- * 原文该块以 '\n' 结尾时，替换后补回一个 '\n'（避免吃掉文件末尾换行）。
+ * 块区间 [start, end) 已不含块尾换行，原块后的换行天然保留在 text.slice(block.end) 中：
+ * 无论原文末尾是否有换行，替换后都原样保留原块的块尾状态。
  * @param {string} rawText
  * @param {Block[]} blocks
  * @param {number} index
@@ -122,8 +144,7 @@ export function replaceBlock(rawText, blocks, index, newText) {
   const block = blocks[index];
   if (!block) return { text, blocks };
 
-  const suffix = text.slice(block.start, block.end).endsWith('\n') ? '\n' : '';
-  const body = normalizeBlockText(newText) + suffix;
+  const body = normalizeBlockText(newText);
   const nextText = text.slice(0, block.start) + body + text.slice(block.end);
 
   const delta = body.length - (block.end - block.start);
@@ -131,12 +152,16 @@ export function replaceBlock(rawText, blocks, index, newText) {
 
   const nextBlocks = blocks.slice();
   const newType = firstRenderableType(body) || block.type;
+  const newLineEnd = block.lineStart + countNewlines(body, 0, body.length);
   nextBlocks[index] = {
     ...block,
     type: newType,
     editable: newType !== 'hr',
     end: block.start + body.length,
-    lineEnd: block.lineStart + countNewlines(body, 0, Math.max(0, body.length - 1)),
+    lineStart: block.lineStart,
+    lineEnd: newLineEnd,
+    sourceLine: block.lineStart,
+    sourceEndLine: newLineEnd,
   };
   for (let i = index + 1; i < nextBlocks.length; i += 1) {
     const b = nextBlocks[i];
@@ -146,10 +171,49 @@ export function replaceBlock(rawText, blocks, index, newText) {
       end: b.end + delta,
       lineStart: b.lineStart + newlineDelta,
       lineEnd: b.lineEnd + newlineDelta,
+      sourceLine: (b.sourceLine ?? b.lineStart) + newlineDelta,
+      sourceEndLine: (b.sourceEndLine ?? b.lineEnd) + newlineDelta,
     };
   }
 
   return { text: nextText, blocks: nextBlocks };
+}
+
+/**
+ * 删除第 index 个块，并安全处理相邻空白行。
+ * 只吞掉该块自身以及紧随其后的连续空白行（/[ \t]*\n/），绝不跨越或删除
+ * 相邻的链接引用定义（def）、脚注定义或原始 HTML（html）块。
+ * 删除文件末尾块时收敛前方多余空行，保留前一块末尾的单个换行。
+ * @param {string} rawText
+ * @param {Block[]} blocks
+ * @param {number} index
+ * @returns {string} 删除后的文本
+ */
+export function deleteBlock(rawText, blocks, index) {
+  const text = String(rawText ?? '');
+  const block = Array.isArray(blocks) ? blocks[index] : null;
+  if (!block) return text;
+
+  let delStart = Math.max(0, Math.min(block.start, text.length));
+  let delEnd = Math.max(delStart, Math.min(block.end, text.length));
+
+  // 仅吞掉块后连续空白行；一旦遇到 def / html 等非空白内容立即停止
+  const blankRun = /^(?:[ \t]*\n)+/.exec(text.slice(delEnd));
+  if (blankRun) delEnd += blankRun[0].length;
+
+  // 删除的是文件末尾内容（后面已无任何 def / html）：收敛前方多余空行，
+  // 但保留前一块末尾的单个换行，绝不跨越或删除任何 def / html token。
+  if (delEnd === text.length && delStart > 0) {
+    while (
+      delStart > 0 &&
+      text.charCodeAt(delStart - 1) === 10 &&
+      (delStart === 1 || text.charCodeAt(delStart - 2) === 10)
+    ) {
+      delStart -= 1;
+    }
+  }
+
+  return text.slice(0, delStart) + text.slice(delEnd);
 }
 
 /**

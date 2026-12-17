@@ -18,11 +18,14 @@ const MIN_ROWS = 3;
  * @param {number} opts.startLine       该块首行的行号（1 基）
  * @param {string} opts.value           块原文
  * @param {(value: string) => void} opts.onChange
- * @param {(visualLines: number) => void} [opts.onResize]
+ * @param {(visualRows: number, logicalLines: number) => void} [opts.onResize]
  * @param {(result: {cancelled: boolean, value: string}) => void} opts.onDone
  */
 export function openInlineEdit({ host, startLine, value, onChange, onResize, onDone }) {
   host.innerHTML = '';
+  const initialLines = Math.max(1, String(value ?? '').split('\n').length);
+  // 原块不足 3 行时按实际行数起步；允许随实际行数收缩（但不少于 minRows）
+  const minRows = Math.min(MIN_ROWS, initialLines);
 
   const gutter = document.createElement('div');
   gutter.className = 'source-inline-gutter';
@@ -32,7 +35,7 @@ export function openInlineEdit({ host, startLine, value, onChange, onResize, onD
 
   const input = document.createElement('textarea');
   input.className = 'source-inline-input';
-  input.value = value;
+  input.value = value ?? '';
   input.wrap = 'soft';
   input.spellcheck = false;
   input.autocapitalize = 'off';
@@ -49,6 +52,7 @@ export function openInlineEdit({ host, startLine, value, onChange, onResize, onD
   let composing = false;
   let lastWidth = -1;
   let perLineRows = [];
+  let logicalLines = initialLines;
 
   function contentWidth() {
     const cs = getComputedStyle(input);
@@ -76,7 +80,9 @@ export function openInlineEdit({ host, startLine, value, onChange, onResize, onD
     const width = contentWidth();
     const lines = input.value.split('\n');
     perLineRows = lines.map((l) => measureLineRows(l, width));
-    return perLineRows.reduce((a, b) => a + b, 0);
+    logicalLines = lines.length;
+    const rawVisual = perLineRows.reduce((a, b) => a + b, 0);
+    return { rawVisual, logicalLines };
   }
 
   function renderGutter() {
@@ -93,13 +99,14 @@ export function openInlineEdit({ host, startLine, value, onChange, onResize, onD
   }
 
   function relayout() {
-    const visualRows = Math.max(MIN_ROWS, computeLayout());
+    const { rawVisual, logicalLines: linesCount } = computeLayout();
+    const visualRows = Math.max(minRows, rawVisual);
     renderGutter();
     const height = visualRows * LINE_HEIGHT;
     host.style.height = `${height}px`;
     input.style.height = `${height}px`;
     lastWidth = input.clientWidth;
-    if (typeof onResize === 'function') onResize(visualRows);
+    if (typeof onResize === 'function') onResize(visualRows, linesCount);
     syncGutter();
   }
 
@@ -113,6 +120,12 @@ export function openInlineEdit({ host, startLine, value, onChange, onResize, onD
     closed = true;
     if (resizeObserver) resizeObserver.disconnect();
     if (typeof onDone === 'function') onDone({ cancelled, value: input.value });
+  }
+
+  /** 静默销毁（不触发 onDone），供丢弃编辑会话时释放 ResizeObserver */
+  function destroy() {
+    closed = true;
+    if (resizeObserver) resizeObserver.disconnect();
   }
 
   input.addEventListener('input', () => {
@@ -234,5 +247,6 @@ export function openInlineEdit({ host, startLine, value, onChange, onResize, onD
     close(cancelled = false) {
       finish(cancelled);
     },
+    destroy,
   };
 }

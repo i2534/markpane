@@ -18,6 +18,50 @@ const pending = new Map();
 /** 引擎（wasm）是否已完成加载/编译；true 后转换无需「加载文档引擎」等待 */
 let readyState = false;
 
+/** 无内容签名、必须按扩展名显式指定格式的类型 */
+const EXPLICIT_FORMATS = { '.csv': 'csv' };
+
+/**
+ * 根据文件名推导 AnyDoc 需要的显式 format；无签名格式（CSV）必须显式传入，
+ * 其他格式返回 undefined 交由 AnyDoc 按内容自动检测。
+ * @param {string} name
+ * @returns {string|undefined}
+ */
+export function formatForFileName(name) {
+  const m = /\.([^.\\/]+)$/.exec(String(name ?? ''));
+  if (!m) return undefined;
+  return EXPLICIT_FORMATS['.' + m[1].toLowerCase()];
+}
+
+/**
+ * 把 AnyDoc 0.2.5 的结构化错误码转换为面向用户的中文提示。
+ * @param {{code?: string, message?: string, pages?: number[]}} err
+ * @returns {string}
+ */
+export function describeAnyDocError(err) {
+  switch (err && err.code) {
+    case 'encrypted':
+      return '文档已加密或受密码保护，无法转换';
+    case 'unsupported':
+      return '不支持的文件格式，或文档内容无法识别';
+    case 'malformed':
+      return '文档结构损坏，无法解析';
+    case 'resourceLimit':
+      return '文档超出安全限制（如解压体积过大或嵌套过深），无法转换';
+    case 'missingPart':
+      return '文档缺少必要组成部分，无法转换';
+    case 'needsOcr': {
+      const list = Array.isArray(err.pages) ? err.pages : [];
+      const shown = list.slice(0, 5).join('、');
+      const more = list.length > 5 ? '等' : '';
+      const pageInfo = shown ? `（第 ${shown} 页${more}）` : '';
+      return `文档为扫描件或纯图片 PDF，需要 OCR 才能提取文本${pageInfo}`;
+    }
+    default:
+      return '文档转换失败: ' + ((err && err.message) || '未知错误');
+  }
+}
+
 /** 引擎是否已就绪（预热完成或转换阶段进入 convert） */
 export function isAnyDocEngineReady() {
   return readyState;
@@ -57,11 +101,19 @@ export function getAnyDocWorker() {
         if (h && typeof h.onPhase === 'function') h.onPhase(d);
         return;
       }
-      const { id, ok, md, error } = d;
+      const { id, ok, md, error, code, pages, pageCount } = d;
       const h = pending.get(id);
       if (!h) return;
       pending.delete(id);
-      ok ? h.resolve(md) : h.reject(new Error(error || 'AnyDoc 转换失败'));
+      if (ok) {
+        h.resolve(md);
+      } else {
+        const err = new Error(error || 'AnyDoc 转换失败');
+        if (code) err.code = code;
+        if (Array.isArray(pages)) err.pages = pages;
+        if (pageCount) err.pageCount = pageCount;
+        h.reject(err);
+      }
     };
     resolve(worker);
   });

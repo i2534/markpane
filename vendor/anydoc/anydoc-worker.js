@@ -6,7 +6,7 @@
  *   接收 { type: 'warmup' }                         → 预热：仅加载/编译 wasm，完成后回 { type: 'ready' }
  *   接收 { id, bytes, format? }                     → 转换任务
  *   发送 { id, type: 'phase', phase: 'engine'|'convert' } → 阶段事件（'engine' 仅出现在需要加载 wasm 时）
- *   发送 { id, ok, md } | { id, ok: false, error }  → 转换结果
+ *   发送 { id, ok, md } | { id, ok: false, error, code?, pages?, pageCount? }  → 转换结果
  *
  * 说明：toMarkdownBytes 是同步阻塞调用，无法在转换中途发心跳；
  * 因此这里只发阶段事件，转换中的「已耗时」计时由主线程负责。
@@ -21,7 +21,7 @@ async function ensureInit() {
     ready = (async () => {
       const res = await fetch('./anydoc_wasm_bg.wasm');
       const wasmBytes = new Uint8Array(await res.arrayBuffer());
-      initSync(wasmBytes);
+      initSync({ module: wasmBytes });
       engineReady = true;
     })();
   }
@@ -52,6 +52,13 @@ self.onmessage = async (e) => {
     const md = toMarkdownBytes(bytes, format || undefined);
     self.postMessage({ id, ok: true, md });
   } catch (err) {
-    self.postMessage({ id, ok: false, error: (err && err.message) || String(err) });
+    self.postMessage({
+      id,
+      ok: false,
+      error: (err && err.message) || String(err),
+      code: (err && err.code) || null,
+      pages: (err && Array.isArray(err.pages)) ? err.pages : undefined,
+      pageCount: (err && err.pageCount) || undefined,
+    });
   }
 };
