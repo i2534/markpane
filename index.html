@@ -25,6 +25,7 @@
   <h1>📝 Markdown 渲染器</h1>
   <div class="upload-area" id="headerTools">
     <span class="file-name" id="fileName">未选择文件</span>
+    <span class="dirty-badge" id="dirtyBadge" role="status" hidden>未保存</span>
     <label class="upload-btn" for="file-input" aria-label="打开文档文件（Markdown / Office / PDF 等）">📂 打开</label>
     <input type="file" id="file-input" accept=".md,.markdown,.mdown,.txt,.doc,.docx,.docm,.ppt,.pptx,.pptm,.ppsx,.ppsm,.xls,.xlsx,.xlsm,.xlsb,.odt,.ods,.odp,.rtf,.epub,.csv,.pdf">
     <button type="button" class="tool-btn" id="layoutBtn" title="切换布局" aria-label="切换布局">📐 双栏</button>
@@ -82,6 +83,8 @@
           <button type="button" class="tool-btn icon-btn" id="undoBtn" title="撤销上一次块编辑 (Ctrl+Z)" aria-label="撤销上一次块编辑" disabled>↩</button>
           <button type="button" class="tool-btn icon-btn" id="redoBtn" title="重做 (Ctrl+Shift+Z / Ctrl+Y)" aria-label="重做" disabled>↪</button>
           <button type="button" class="tool-btn icon-btn" id="historyBtn" title="编辑历史（可跳转到任意一步）" aria-label="编辑历史" aria-haspopup="menu" disabled>🕘</button>
+          <button type="button" class="tool-btn save-btn" id="saveBtn" title="保存文件 (Ctrl+S)" aria-label="保存文件" disabled>💾 保存</button>
+          <button type="button" class="tool-btn auto-save-btn" id="autoSaveBtn" aria-pressed="false" title="开启后，块编辑提交完成将自动写回原文件（需文件写入权限）" aria-label="自动保存">⏱ 自动</button>
         </span>
         <div class="search-box">
           <input type="text" class="search-input" id="searchInput" placeholder="搜索源码..." aria-label="搜索源码">

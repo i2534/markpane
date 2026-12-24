@@ -157,6 +157,7 @@ export function createEditSession({
     if (!n) { setStatus('没有可撤销的编辑', 'info'); return; }
     const srcTop = DOM.sourceBody.scrollTop;
     const rndTop = DOM.renderBody.scrollTop;
+    const before = state.rawText;
     let cur = state.rawText;
     for (let i = 0; i < n; i++) {
       const top = state.undoStack[state.undoStack.length - 1];
@@ -168,6 +169,7 @@ export function createEditSession({
     renderMarkdown(state.rawText, state.currentFileName, { restoreScroll: true });
     updateDirtyIndicator();
     updateUndoRedoUI();
+    onAfterFinish({ changed: cur !== before, kind: 'undo' });
     setStatus(`已撤销 ${n} 步`, 'info');
   }
 
@@ -177,6 +179,7 @@ export function createEditSession({
     if (!n) { setStatus('没有可重做的编辑', 'info'); return; }
     const srcTop = DOM.sourceBody.scrollTop;
     const rndTop = DOM.renderBody.scrollTop;
+    const before = state.rawText;
     let cur = state.rawText;
     for (let i = 0; i < n; i++) {
       const top = state.redoStack[state.redoStack.length - 1];
@@ -189,6 +192,7 @@ export function createEditSession({
     renderMarkdown(state.rawText, state.currentFileName, { restoreScroll: true });
     updateDirtyIndicator();
     updateUndoRedoUI();
+    onAfterFinish({ changed: cur !== before, kind: 'redo' });
     setStatus(`已重做 ${n} 步`, 'info');
   }
 
@@ -337,15 +341,8 @@ export function createEditSession({
       return;
     }
 
-    // 清空块：确认后连同后面的分隔空行一起删掉
+    // 清空块：直接删除（可 Ctrl+Z 撤销），连同后面的分隔空行一起删掉
     if (!String(finalValue).trim()) {
-      if (!window.confirm('删除这个块？')) {
-        discardEditSession();
-        state.rawText = snapshot;
-        renderMarkdown(state.rawText, state.currentFileName, { restoreScroll: true });
-        updateDirtyIndicator();
-        return;
-      }
       if (index < 0) {
         // 块已成孤儿：绝不回退到"删到文件尾"，恢复快照并提示
         discardEditSession();
@@ -361,6 +358,7 @@ export function createEditSession({
       state.rawText = deleteBlock(state.rawText, state.blocks, index);
       renderMarkdown(state.rawText, state.currentFileName, { restoreScroll: true });
       updateDirtyIndicator();
+      onAfterFinish({ changed: snapshot !== state.rawText, kind: 'delete' });
       return;
     }
 
@@ -387,7 +385,7 @@ export function createEditSession({
       renderMarkdown(state.rawText, state.currentFileName, { restoreScroll: true });
     }
     updateDirtyIndicator();
-    onAfterFinish();
+    onAfterFinish({ changed: snapshot !== state.rawText, kind: 'finish' });
   }
 
   /** 按需构建块索引，并在对齐成立时绑定预览元素 */

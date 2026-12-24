@@ -33,6 +33,9 @@ const state = {
   searchMatchIdx: -1,
   searchMatchLines: [],
   currentFileName: '',
+  // 仅存浏览器可提供的相对路径（webkitRelativePath）或文件名；
+  // 浏览器出于隐私不向网页暴露本地绝对路径，故不伪造绝对路径。
+  currentFilePath: '',
   fileWatcher: null,
   sourceScrollTop: 0,
   renderScrollTop: 0,
@@ -63,6 +66,7 @@ const state = {
   editDomLineStart: 0,       // 当前预览 DOM 中正在编辑块的起始行基准
   editDomLineEnd: 0,         // 当前预览 DOM 中正在编辑块的结束行基准
   diskDiverged: false,       // 磁盘已被外部修改且用户选择保留本地改动（视同 dirty）
+  autoSave: false,           // 可选自动保存（默认关闭，localStorage 持久化偏好）
 };
 
 const RELOAD_DEBOUNCE_MS = 500;
@@ -78,6 +82,9 @@ const DOM = {
   redoBtn: document.getElementById('redoBtn'),
   historyBtn: document.getElementById('historyBtn'),
   historyMenu: document.getElementById('historyMenu'),
+  saveBtn: document.getElementById('saveBtn'),
+  autoSaveBtn: document.getElementById('autoSaveBtn'),
+  dirtyBadge: document.getElementById('dirtyBadge'),
   fileName: document.getElementById('fileName'),
   tocItems: document.getElementById('tocItems'),
   toc: document.getElementById('toc'),
@@ -137,6 +144,38 @@ const mermaidCtl = createMermaidController({
   setStatus: (...args) => setStatus(...args),
 });
 
+/** 自动保存是否“会跑”（仅看开关/预览/句柄；权限与脏状态在执行时再复查） */
+function autoSaveWillRun() {
+  return state.autoSave === true && !state.isConvertedPreview && Boolean(state.currentFileHandle);
+}
+
+function updateAutoSaveUI() {
+  if (!DOM.autoSaveBtn) return;
+  DOM.autoSaveBtn.classList.toggle('active', state.autoSave);
+  DOM.autoSaveBtn.setAttribute('aria-pressed', state.autoSave ? 'true' : 'false');
+}
+
+/**
+ * 可选自动保存（默认关闭）：防抖后静默写盘。
+ * 安全边界全部满足才写盘：开关开启、非转换预览、有句柄、非保存/渲染/编辑中、
+ * 有实际改动、磁盘未分叉；且只在已有 readwrite 权限时写盘——绝不弹窗请求权限，
+ * 绝不触发 downloadCopy() 下载框。
+ */
+const scheduleAutoSave = debounce(async () => {
+  if (!state.autoSave) return;
+  if (state.isConvertedPreview || !state.currentFileHandle) return;
+  if (state.saving || state.rendering || state.editBlock) return;
+  if (state.rawText === state.savedText) return;
+  if (state.diskDiverged) {
+    setStatus('磁盘文件已被外部修改，自动保存已暂停，请手动确认保存', 'warning');
+    return;
+  }
+  try {
+    if (await state.currentFileHandle.queryPermission({ mode: 'readwrite' }) !== 'granted') return;
+  } catch (_) { return; }
+  await writeCurrentFileToHandle({ silent: true });
+}, CONFIG.AUTO_SAVE_DEBOUNCE_MS);
+
 // editSession 依赖的 renderMarkdown / renderBlockOnly / performSearch /
 // updateStatsIncremental / updateDirtyIndicator 均为函数声明（提升），此处可安全引用。
 const editSession = createEditSession({
@@ -149,7 +188,28 @@ const editSession = createEditSession({
   updateDirtyIndicator: () => updateDirtyIndicator(),
   setStatus: (...args) => setStatus(...args),
   performSearch: (...args) => performSearch(...args),
-  onAfterFinish: () => mermaidCtl.maybeRerenderMermaidForTheme(),
+  onAfterFinish: (info) => {
+    mermaidCtl.maybeRerenderMermaidForTheme();
+    if (!info?.changed) return;
+    if (info.kind === 'delete') {
+      // 删块靠撤销兜底，必须让用户看到可撤销提示；自动保存时不附加未保存后缀
+      const willAutoSave = autoSaveWillRun();
+      setStatus(
+        willAutoSave
+          ? '已删除块（Ctrl+Z 可撤销）'
+          : '已删除块（Ctrl+Z 可撤销） · 尚未保存到文件（Ctrl+S 或点「保存」）',
+        willAutoSave ? 'info' : 'warning',
+      );
+      if (willAutoSave) scheduleAutoSave();
+      return;
+    }
+    if (autoSaveWillRun()) {
+      scheduleAutoSave();
+    } else if (info.kind === 'finish') {
+      // 提交产生了改动但不会自动写盘：退出编辑时提醒，别让用户以为已保存
+      setStatus('已提交改动 · 尚未保存到文件（Ctrl+S 或点「保存」）', 'warning');
+    }
+  },
 });
 
 let lightboxLastFocus = null;
@@ -413,9 +473,18 @@ function loadFile(file, opts = {}) {
     setStatus(`不支持的文件类型: ${ext}`, 'warning');
     return;
   }
+  // 未保存保护：校验通过后、拆旧 watcher / 丢弃编辑会话之前先确认，取消则原文档毫发无损
+  const editDirty = Boolean(state.editBlock) && editSession.getInlineEditor?.()?.getValue() !== state.editOriginal;
+  if (state.currentFileName && !state.isConvertedPreview
+      && (state.rawText !== state.savedText || state.diskDiverged || editDirty)) {
+    if (!window.confirm('当前文件有未保存改动，打开新文件将丢失这些改动，确定继续吗？')) return;
+  }
   // 校验通过后才收尾旧编辑会话、拆旧 watcher（同时取消挂起的重载 debounce），开启新加载世代
   if (state.editBlock) editSession.discardEditSession();
   teardownFileWatcher();
+  // 仅记录浏览器可提供的相对路径（webkitRelativePath 非空时），否则退回文件名；
+  // 浏览器出于隐私不暴露本地绝对路径，此处不伪造绝对路径。
+  state.currentFilePath = file.webkitRelativePath || file.name;
   const gen = ++loadGeneration;
   if (isAnydoc) {
     loadNonMarkdownFile(file, opts.handle, { ...opts, gen });
@@ -528,6 +597,7 @@ async function loadNonMarkdownFile(file, handle, opts = {}) {
 }
 
 function teardownFileWatcher() {
+  scheduleAutoSave.cancel?.();
   reloadFileDebounced.cancel?.();
   reloadConvertedDebounced.cancel?.();
   if (state.fileWatcher) {
@@ -615,35 +685,26 @@ function downloadCopy() {
   setStatus('已下载副本（当前文件没有写入权限）', 'warning');
 }
 
-async function saveCurrentFile() {
-  if (!state.currentFileName) return;
-  if (state.isConvertedPreview) {
-    setStatus('转换预览为只读，不能保存', 'info');
-    return;
-  }
-  // 先结束进行中的编辑会话：把 textarea 终值（含防抖窗口内的最后输入）应用进 rawText，
-  // 否则 Ctrl+S 会保存/下载旧文本，丢掉最后几次 keystroke。
-  if (state.editBlock) editSession.finishBlockEdit({ cancelled: false });
+/**
+ * 共享写盘 helper：手动保存与自动保存共用。
+ * @param {{ silent?: boolean }} opts silent 时绝不请求权限、绝不下载副本（自动保存）
+ * @returns {Promise<boolean>} 是否成功写盘
+ */
+async function writeCurrentFileToHandle({ silent = false } = {}) {
   const handle = state.currentFileHandle;
-  if (!handle) {
-    downloadCopy();
-    return;
-  }
-  if (state.rawText === state.savedText && !state.diskDiverged) {
-    setStatus('没有需要保存的改动', 'info');
-    return;
-  }
+  if (!handle || state.saving) return false;
   // 写盘前定格要保存的文本：await 期间用户可能继续输入，savedText 只能对应实际写盘内容
   const textToSave = state.rawText;
   state.saving = true;
   try {
     const perm = await handle.queryPermission({ mode: 'readwrite' });
     if (perm !== 'granted') {
+      if (silent) return false; // 自动保存绝不弹窗请求权限
       const req = await handle.requestPermission({ mode: 'readwrite' });
       if (req !== 'granted') {
         setStatus('没有写入权限，已改为下载副本', 'warning');
         downloadCopy();
-        return;
+        return false;
       }
     }
     const { size, lastModified, encoded } = await saveToHandle(handle, textToSave, {
@@ -660,21 +721,110 @@ async function saveCurrentFile() {
     state.lastStamp = `${lastModified}:${size}`;
     state.savedText = textToSave;
     updateDirtyIndicator();
-    setStatus(`已保存 · ${new Date().toLocaleTimeString('zh-CN')}`, 'success');
+    setStatus(silent
+      ? `已自动保存 · ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`
+      : `已保存 · ${new Date().toLocaleTimeString('zh-CN')}`, 'success');
+    return true;
   } catch (err) {
     console.error('保存失败:', err);
-    setStatus('保存失败: ' + (err?.message || '未知错误'), 'error');
+    if (!silent) setStatus('保存失败: ' + (err?.message || '未知错误'), 'error');
+    return false;
   } finally {
     state.saving = false;
   }
 }
 
-/** 标题与文件名旁的未保存标记 */
+async function saveCurrentFile() {
+  if (!state.currentFileName) return;
+  if (state.isConvertedPreview) {
+    setStatus('转换预览为只读，不能保存', 'info');
+    return;
+  }
+  // 先结束进行中的编辑会话：把 textarea 终值（含防抖窗口内的最后输入）应用进 rawText，
+  // 否则 Ctrl+S 会保存/下载旧文本，丢掉最后几次 keystroke。
+  if (state.editBlock) editSession.finishBlockEdit({ cancelled: false });
+  if (!state.currentFileHandle) {
+    downloadCopy();
+    return;
+  }
+  if (state.rawText === state.savedText && !state.diskDiverged) {
+    setStatus('没有需要保存的改动', 'info');
+    return;
+  }
+  await writeCurrentFileToHandle({ silent: false });
+}
+
+async function toggleAutoSave() {
+  if (state.autoSave) {
+    state.autoSave = false;
+    try { localStorage.setItem(CONFIG.AUTO_SAVE_STORAGE_KEY, '0'); } catch (_) { /* 忽略存储失败 */ }
+    scheduleAutoSave.cancel?.();
+    updateAutoSaveUI();
+    setStatus('自动保存已关闭', 'info');
+    return;
+  }
+  if (state.currentFileHandle && !state.isConvertedPreview) {
+    try {
+      let perm = await state.currentFileHandle.queryPermission({ mode: 'readwrite' });
+      if (perm !== 'granted') perm = await state.currentFileHandle.requestPermission({ mode: 'readwrite' });
+      if (perm !== 'granted') {
+        setStatus('未获得文件写入权限，自动保存未开启', 'warning');
+        return; // 保持关闭，不写偏好
+      }
+    } catch (_) {
+      setStatus('未获得文件写入权限，自动保存未开启', 'warning');
+      return;
+    }
+  }
+  state.autoSave = true;
+  try { localStorage.setItem(CONFIG.AUTO_SAVE_STORAGE_KEY, '1'); } catch (_) { /* 忽略存储失败 */ }
+  updateAutoSaveUI();
+  if (!state.currentFileHandle || state.isConvertedPreview) {
+    setStatus('当前文件无写入句柄，打开支持写入的文件后将自动生效', 'warning');
+  } else if (state.rawText !== state.savedText && !state.diskDiverged) {
+    scheduleAutoSave();
+  } else {
+    setStatus('自动保存已开启', 'success');
+  }
+}
+
+/** 同步 #fileName 的悬停提示：优先相对路径，否则完整文件名（含转换预览后缀） */
+function syncFileNameTitle() {
+  const suffix = state.isConvertedPreview ? '（转换预览）' : '';
+  DOM.fileName.title = state.currentFilePath
+    ? state.currentFilePath + suffix
+    : (state.currentFileName ? state.currentFileName + suffix : '');
+}
+
+/** 标题与文件名旁的未保存标记 + 保存按钮状态 */
 function updateDirtyIndicator() {
-  const dirty = Boolean(state.currentFileName) && (state.rawText !== state.savedText || state.diskDiverged);
+  const dirty = Boolean(state.currentFileName) && !state.isConvertedPreview
+    && (state.rawText !== state.savedText || state.diskDiverged);
   const base = state.currentFileName || '';
   document.title = dirty ? `● ${base}` : base;
-  DOM.fileName.textContent = base + (state.isConvertedPreview ? '（转换预览）' : '') + (dirty ? ' ●' : '');
+  DOM.fileName.textContent = base
+    ? base + (state.isConvertedPreview ? '（转换预览）' : '')
+    : '未选择文件';
+  syncFileNameTitle();
+  if (DOM.dirtyBadge) DOM.dirtyBadge.hidden = !dirty;
+  if (!DOM.saveBtn) return;
+  if (!state.currentFileName || state.isConvertedPreview) {
+    DOM.saveBtn.disabled = true;
+    DOM.saveBtn.textContent = '💾 保存';
+    DOM.saveBtn.classList.remove('is-dirty');
+    DOM.saveBtn.title = state.isConvertedPreview ? '转换预览为只读，不能保存' : '打开文件后才能保存';
+  } else if (state.currentFileHandle) {
+    DOM.saveBtn.textContent = '💾 保存';
+    DOM.saveBtn.disabled = !dirty;
+    DOM.saveBtn.classList.toggle('is-dirty', dirty);
+    DOM.saveBtn.title = dirty ? '有未保存改动 · 点击保存 (Ctrl+S)' : '没有未保存改动';
+  } else {
+    // 无句柄（普通 <input> / 无句柄拖拽）：随时可下载副本，有改动时仍亮起
+    DOM.saveBtn.textContent = '💾 另存';
+    DOM.saveBtn.disabled = false;
+    DOM.saveBtn.classList.toggle('is-dirty', dirty);
+    DOM.saveBtn.title = '无文件句柄 · 点击下载副本 (Ctrl+S)';
+  }
 }
 
 /** 给外链补 target/rel；root 可以是整篇内容容器或单块节点 */
@@ -1232,6 +1382,7 @@ async function renderMarkdown(text, name, opts = {}) {
     DOM.content.style.display = 'block';
     DOM.emptyState.style.display = 'none';
     DOM.fileName.textContent = state.currentFileName + (state.isConvertedPreview ? '（转换预览）' : '');
+    syncFileNameTitle();
 
     decorateExternalLinks();
 
@@ -1470,6 +1621,9 @@ function bindEvents() {
     scrollToAnchorTarget(tocItem.getAttribute('href') || '');
   });
 
+  DOM.saveBtn?.addEventListener('click', () => saveCurrentFile());
+  DOM.autoSaveBtn?.addEventListener('click', () => toggleAutoSave());
+
   DOM.undoBtn.addEventListener('click', () => editSession.undoBlockEdit());
   DOM.redoBtn.addEventListener('click', () => editSession.redoBlockEdit());
   DOM.historyBtn.addEventListener('click', (e) => {
@@ -1701,6 +1855,10 @@ function init() {
     DOM.syncScrollBtn.classList.add('active');
     DOM.syncScrollBtn.textContent = '🔗 已同步';
   }
+  // 恢复自动保存偏好（无句柄时仍显示偏好，开启后打开可写文件即生效）
+  try { state.autoSave = localStorage.getItem(CONFIG.AUTO_SAVE_STORAGE_KEY) === '1'; } catch (_) { state.autoSave = false; }
+  updateAutoSaveUI();
+  updateDirtyIndicator();
   updateSyncScrollAvailability();
   syncFabCollapsedUI();
   initTocControls();
