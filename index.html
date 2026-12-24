@@ -25,7 +25,7 @@
   <h1>📝 Markdown 渲染器</h1>
   <div class="upload-area" id="headerTools">
     <span class="file-name" id="fileName">未选择文件</span>
-    <label class="upload-btn" for="file-input" aria-label="打开 Markdown 文件">📂 打开</label>
+    <label class="upload-btn" for="file-input" aria-label="打开文档文件（Markdown / Office / PDF 等）">📂 打开</label>
     <input type="file" id="file-input" accept=".md,.markdown,.mdown,.txt,.doc,.docx,.docm,.ppt,.pptx,.pptm,.ppsx,.ppsm,.xls,.xlsx,.xlsm,.xlsb,.odt,.ods,.odp,.rtf,.epub,.csv,.pdf">
     <button type="button" class="tool-btn" id="layoutBtn" title="切换布局" aria-label="切换布局">📐 双栏</button>
     <button type="button" class="tool-btn" id="themeToggle" title="切换暗黑模式" aria-label="切换暗黑模式">🌙</button>
@@ -64,8 +64,8 @@
         </div>
         <div class="empty-state" id="emptyState">
           <div class="icon">📄</div>
-          <p>拖拽或选择 Markdown 文件</p>
-          <p class="hint">支持 .md .markdown .mdown .txt</p>
+          <p>拖拽或选择文档文件</p>
+          <p class="hint">支持 .md .markdown .mdown .txt 及 Office / PDF / CSV 等</p>
         </div>
         <div id="content" style="display:none;"></div>
       </div>
@@ -150,7 +150,7 @@
   <img class="lightbox-img" id="lightboxImg" alt="预览">
 </div>
 
-<div class="drop-overlay" id="dropOverlay" aria-hidden="true">松开以打开 Markdown 文件</div>
+<div class="drop-overlay" id="dropOverlay" aria-hidden="true">松开以打开文档文件</div>
 
 <script type="module" src="js/app.js"></script>
 </body>

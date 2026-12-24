@@ -18,12 +18,16 @@ let engineReady = false;
 
 async function ensureInit() {
   if (!ready) {
-    ready = (async () => {
+    const p = (async () => {
       const res = await fetch('./anydoc_wasm_bg.wasm');
+      if (!res.ok) throw new Error('WASM 加载失败: HTTP ' + res.status);
       const wasmBytes = new Uint8Array(await res.arrayBuffer());
       initSync({ module: wasmBytes });
       engineReady = true;
     })();
+    ready = p;
+    // 失败时清除状态，确保 warmup、并发请求与后续转换均能重试
+    p.catch(() => { if (ready === p) { ready = null; engineReady = false; } });
   }
   return ready;
 }

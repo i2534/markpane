@@ -1,6 +1,6 @@
 import { CONFIG } from './config.js';
 import { debounce, escapeHtml, isTypingTarget } from './utils.js';
-import { libReady, ensureMermaid } from './deps.js';
+import { libReady } from './deps.js';
 import {
   getTopLevelBlockElements,
   tokenMatchesDom,
@@ -13,8 +13,11 @@ import { createSyncScrollController } from './sync-scroll.js';
 import { isFsSupported, openFileFromPicker, createFileWatcher, saveFileHandle } from './file-system.js';
 import { convertToMarkdown, warmUpAnyDoc, isAnyDocEngineReady, formatForFileName, describeAnyDocError } from './anydoc-loader.js';
 import { registerServiceWorker, initFileHandling } from './pwa.js';
-import { buildBlocks, blockAtLine, replaceBlock, deleteBlock, countRenderableTokens } from './blocks.js';
-import { openInlineEdit } from './inline-edit.js';
+import { blockAtLine } from './blocks.js';
+import { createMermaidController, trustedMermaidContainers } from './mermaid.js';
+import { generateToc } from './toc.js';
+import { createEditSession } from './edit-session.js';
+import { exportHTML } from './export.js';
 import { detectBom, detectEol, detectLineBreaks, encodeForWrite, saveToHandle } from './save.js';
 
 const state = {
@@ -128,6 +131,27 @@ const syncCtl = createSyncScrollController({
   sourceBody: DOM.sourceBody,
 });
 
+const mermaidCtl = createMermaidController({
+  getState: () => state,
+  contentEl: DOM.content,
+  setStatus: (...args) => setStatus(...args),
+});
+
+// editSession 依赖的 renderMarkdown / renderBlockOnly / performSearch /
+// updateStatsIncremental / updateDirtyIndicator 均为函数声明（提升），此处可安全引用。
+const editSession = createEditSession({
+  state,
+  DOM,
+  virtualSource,
+  renderMarkdown: (...args) => renderMarkdown(...args),
+  renderBlockOnly: (...args) => renderBlockOnly(...args),
+  updateStatsIncremental: (...args) => updateStatsIncremental(...args),
+  updateDirtyIndicator: () => updateDirtyIndicator(),
+  setStatus: (...args) => setStatus(...args),
+  performSearch: (...args) => performSearch(...args),
+  onAfterFinish: () => mermaidCtl.maybeRerenderMermaidForTheme(),
+});
+
 let lightboxLastFocus = null;
 
 const STATUS_PERSIST_MS = 3000;
@@ -228,7 +252,11 @@ async function toggleTheme() {
     }
   });
   if (state.rawText && libReady.mermaid) {
-    await renderMermaidBlocks(true);
+    if (state.rendering || state.editBlock) {
+      mermaidCtl.markThemeDirty();
+    } else {
+      await mermaidCtl.renderMermaidBlocks(true);
+    }
   }
 }
 
@@ -386,7 +414,7 @@ function loadFile(file, opts = {}) {
     return;
   }
   // 校验通过后才收尾旧编辑会话、拆旧 watcher（同时取消挂起的重载 debounce），开启新加载世代
-  if (state.editBlock) discardEditSession();
+  if (state.editBlock) editSession.discardEditSession();
   teardownFileWatcher();
   const gen = ++loadGeneration;
   if (isAnydoc) {
@@ -414,7 +442,7 @@ function loadFile(file, opts = {}) {
       if (gen !== loadGeneration) return;
       state.savedText = state.rawText;
       state.currentFileHandle = opts.handle || null;
-      state.undoStack = []; state.redoStack = []; updateUndoRedoUI();
+      state.undoStack = []; state.redoStack = []; editSession.updateUndoRedoUI();
       state.lastStamp = `${file.lastModified}:${file.size}`;
       updateDirtyIndicator();
       if (opts.handle) {
@@ -481,7 +509,7 @@ async function loadNonMarkdownFile(file, handle, opts = {}) {
     // 转换预览建立保存基线：rawText 即"已保存"，避免外部改动误弹"保留我的改动"
     state.savedText = state.rawText;
     state.lastStamp = `${file.lastModified}:${file.size}`;
-    state.undoStack = []; state.redoStack = []; updateUndoRedoUI();
+    state.undoStack = []; state.redoStack = []; editSession.updateUndoRedoUI();
     updateDirtyIndicator();
     setProgress(false);
     setStatus(`已转换为 Markdown 预览（${file.name}）`, 'success', { persist: true });
@@ -556,48 +584,13 @@ function restoreScrollPosition(behavior = 'auto') {
 
 /* ==================== 片段就地编辑 ==================== */
 
-const PREVIEW_DEBOUNCE_MS = 200;
-let inlineEditor = null;
-let blockPreviewTimer = null;
 let renderGeneration = 0;    // renderMarkdown 重入保护
 let loadGeneration = 0;      // 文件加载/转换世代锁（防止过期异步任务回写新文档）
-const trustedMermaidContainers = new WeakSet(); // 可信 Mermaid 容器（导出时仅回填这些）
-let historyMenuOpen = false;
 
 function countCharsOf(text) {
   return String(text).replace(/\s+/g, '').length;
 }
 
-/** 判断这次编辑是否需要暂停实时预览 */
-function freezeReason(block, raw) {
-  if (!block || !block.element) return 'fallback';
-  if (countRenderableTokens(raw) !== 1) return 'split';
-  // C3 已剥离块尾换行：按 replaceBlock 实际写入的 body 检查合并/拆分，避免误判
-  const body = String(raw ?? '').replace(/(?:\n[ \t]*)+$/, '');
-  const fences = (raw.match(/^\s{0,3}(```|~~~)/gm) || []).length;
-  if (fences % 2 === 1) return 'fence';
-  if (fences > 0 && block.type !== 'code') return 'fence';
-  if (/^\s{0,3}<(div|details|section|table|figure|pre|script|style|iframe)\b/im.test(raw)) return 'html';
-  // 快捷引用 [foo] / 脚注：单块解析拿不到全文定义；文档含定义时任何含 [ 的编辑都冻结
-  const hasDefs = /^\s{0,3}\[[^\]\n]+\]:/m.test(state.rawText) || /\[\^/.test(state.rawText);
-  if (/\]\[|\[\^/.test(raw) || (hasDefs && raw.includes('['))) return 'ref';
-  // 与邻块合并/边界变化：新文本+分隔+邻块一起 lex，token 数不符即冻结
-  const idx = state.blocks.indexOf(block);
-  const next = state.blocks[idx + 1];
-  if (next) {
-    const sep = state.rawText.slice(block.end, next.start);
-    const nextRaw = state.rawText.slice(next.start, next.end);
-    if (countRenderableTokens(body + sep + nextRaw) !== 1 + countRenderableTokens(nextRaw)) return 'merge';
-  }
-  const prev = state.blocks[idx - 1];
-  if (prev) {
-    const sep = state.rawText.slice(prev.end, block.start);
-    const prevRaw = state.rawText.slice(prev.start, prev.end);
-    if (countRenderableTokens(prevRaw + sep + body) !== countRenderableTokens(prevRaw) + 1) return 'merge';
-  }
-  if (/^\s{0,3}(```|~~~)mermaid/m.test(raw)) return 'mermaid';
-  return null;
-}
 
 function updateStatsIncremental(oldText, newText) {
   const lineDelta = String(newText).split('\n').length - String(oldText).split('\n').length;
@@ -630,7 +623,7 @@ async function saveCurrentFile() {
   }
   // 先结束进行中的编辑会话：把 textarea 终值（含防抖窗口内的最后输入）应用进 rawText，
   // 否则 Ctrl+S 会保存/下载旧文本，丢掉最后几次 keystroke。
-  if (state.editBlock) finishBlockEdit({ cancelled: false });
+  if (state.editBlock) editSession.finishBlockEdit({ cancelled: false });
   const handle = state.currentFileHandle;
   if (!handle) {
     downloadCopy();
@@ -759,387 +752,25 @@ function renderBlockOnly(block, raw) {
   addCopyCodeButtons(next);
   setupImageLightbox(next);
   decorateExternalLinks(next);
-  generateToc();
+  generateToc(DOM.content, DOM.tocItems);
   return true;
 }
 
-/** 编辑框内容变化（防抖）。块对象会被替换，所以永远从 state.editBlock 取当前引用 */
-function scheduleBlockPreview(value) {
-  state.editValue = value;
-  if (blockPreviewTimer) clearTimeout(blockPreviewTimer);
-  blockPreviewTimer = setTimeout(() => {
-    blockPreviewTimer = null;
-    applyBlockText(value);
-  }, PREVIEW_DEBOUNCE_MS);
-}
 
-function applyBlockText(newText) {
-  const block = state.editBlock;
-  if (!block) return;
-  const index = state.blocks.indexOf(block);
-  if (index < 0) return;
 
-  const oldBlock = state.blocks[index];
-  const oldText = state.rawText.slice(oldBlock.start, oldBlock.end);
 
-  const { text, blocks } = replaceBlock(state.rawText, state.blocks, index, newText);
-  state.rawText = text;
-  state.blocks = blocks;
-  state.blocksForText = state.rawText;
-  const block2 = state.blocks[index];
-  state.editBlock = block2;
 
-  updateStatsIncremental(oldText, state.rawText.slice(block2.start, block2.end));
-  updateDirtyIndicator();
 
-  const reason = freezeReason(block2, newText);
-  if (reason) {
-    if (!state.editFreeze) setStatus('预览已暂停，结束编辑后更新', 'info');
-    state.editFreeze = { pendingText: newText, reason };
-    state.editFreezeEver = true;
-    return;
-  }
-  state.editFreeze = null;
-  if (!renderBlockOnly(block2, newText)) {
-    state.editFreeze = { pendingText: newText, reason: 'render-failed' };
-    state.editFreezeEver = true;
-    setStatus('预览已暂停，结束编辑后更新', 'info');
-  }
-}
 
-function discardEditSession() {
-  if (blockPreviewTimer) {
-    clearTimeout(blockPreviewTimer);
-    blockPreviewTimer = null;
-  }
-  inlineEditor?.destroy?.();
-  state.editBlock = null;
-  state.editFreeze = null;
-  inlineEditor = null;
-  state.editDomLineStart = 0;
-  state.editDomLineEnd = 0;
-  if (DOM.editBadge) DOM.editBadge.classList.remove('show');
-  virtualSource.clearEditRange();
-  updateUndoRedoUI();
-}
 
-function trimStack(stack) {
-  while (stack.length > 20) stack.shift();
-  let total = stack.reduce((n, t) => n + t.text.length, 0);
-  while (stack.length > 1 && total > 8 * 1024 * 1024) {
-    total -= stack.shift().text.length;
-  }
-}
 
-function pushUndoSnapshot(text, label) {
-  state.undoStack.push({ text, label: label || '编辑', ts: Date.now() });
-  trimStack(state.undoStack);
-  state.redoStack.length = 0; // 新提交使 redo 分支失效
-}
 
-function pushRedoSnapshot(text, label) {
-  state.redoStack.push({ text, label: label || '编辑', ts: Date.now() });
-  trimStack(state.redoStack);
-}
 
-const BLOCK_TYPE_NAMES = {
-  heading: '标题', paragraph: '段落', list: '列表', code: '代码',
-  table: '表格', blockquote: '引用', hr: '分隔线', html: 'HTML',
-};
-
-/** 历史菜单条目的人类可读标签 */
-/** 历史菜单条目标签：操作类型 + 块类型/行号 + 旧→新摘要 */
-function editLabel(block, newText, oldText) {
-  const type = BLOCK_TYPE_NAMES[block?.type] || '块';
-  const line = block?.lineStart ?? '?';
-  const clean = (t) => String(t || '').trim().replace(/\s+/g, ' ');
-  const snip = (t) => t.slice(0, 8);
-  const nw = clean(newText);
-  const od = clean(oldText);
-  if (!nw) return `🗑 删除${type} · 行${line}${od ? ' · ' + snip(od) : ''}`;
-  const op = countRenderableTokens(newText) > 1 ? '✂️ 拆分' : '✏️ 修改';
-  const change = od && od !== nw ? ` · ${snip(od)}→${snip(nw)}` : ' · ' + snip(nw);
-  return `${op}${type} · 行${line}${change}`;
-}
-
-/** 同步撤销/重做/历史按钮可用态；编辑中禁用，避免误丢未提交输入 */
-function updateUndoRedoUI() {
-  const editing = Boolean(state.editBlock);
-  if (DOM.undoBtn) DOM.undoBtn.disabled = editing || !state.undoStack.length;
-  if (DOM.redoBtn) DOM.redoBtn.disabled = editing || !state.redoStack.length;
-  if (DOM.historyBtn) DOM.historyBtn.disabled = editing || (!state.undoStack.length && !state.redoStack.length);
-  if (historyMenuOpen) renderHistoryMenu();
-}
-
-/** 一次性撤销 n 步（单遍重渲染），途经状态压入 redo */
-function jumpUndo(n) {
-  n = Math.min(n, state.undoStack.length);
-  if (!n) { setStatus('没有可撤销的编辑', 'info'); return; }
-  const srcTop = DOM.sourceBody.scrollTop;
-  const rndTop = DOM.renderBody.scrollTop;
-  let cur = state.rawText;
-  for (let i = 0; i < n; i++) {
-    const top = state.undoStack[state.undoStack.length - 1];
-    pushRedoSnapshot(cur, top.label);
-    cur = state.undoStack.pop().text;
-  }
-  state.rawText = cur;
-  state.sourceScrollTop = srcTop; state.renderScrollTop = rndTop;
-  renderMarkdown(state.rawText, state.currentFileName, { restoreScroll: true });
-  updateDirtyIndicator();
-  updateUndoRedoUI();
-  setStatus(`已撤销 ${n} 步`, 'info');
-}
-
-/** 一次性重做 n 步（单遍重渲染），途经状态压入 undo（不清 redo） */
-function jumpRedo(n) {
-  n = Math.min(n, state.redoStack.length);
-  if (!n) { setStatus('没有可重做的编辑', 'info'); return; }
-  const srcTop = DOM.sourceBody.scrollTop;
-  const rndTop = DOM.renderBody.scrollTop;
-  let cur = state.rawText;
-  for (let i = 0; i < n; i++) {
-    const top = state.redoStack[state.redoStack.length - 1];
-    state.undoStack.push({ text: cur, label: top.label, ts: Date.now() });
-    trimStack(state.undoStack);
-    cur = state.redoStack.pop().text;
-  }
-  state.rawText = cur;
-  state.sourceScrollTop = srcTop; state.renderScrollTop = rndTop;
-  renderMarkdown(state.rawText, state.currentFileName, { restoreScroll: true });
-  updateDirtyIndicator();
-  updateUndoRedoUI();
-  setStatus(`已重做 ${n} 步`, 'info');
-}
-
-function fmtHistoryTime(ts) {
-  return new Date(ts).toLocaleTimeString('zh-CN', { hour12: false });
-}
-
-/** 渲染历史下拉：可重做 / 可撤销 两段，条目点击跳转到对应步 */
-function renderHistoryMenu() {
-  const m = DOM.historyMenu;
-  if (!m) return;
-  let html = '';
-  const section = (title, stack, kind) => {
-    if (!stack.length) return '';
-    let s = `<div class="history-section">${title}</div>`;
-    for (let i = stack.length - 1; i >= 0; i--) {
-      const e = stack[i];
-      const steps = stack.length - i;
-      s += `<button type="button" class="history-item" data-kind="${kind}" data-steps="${steps}">` +
-        `<span class="history-label">${escapeHtml(e.label)}</span>` +
-        `<span class="history-time">${fmtHistoryTime(e.ts)}</span></button>`;
-    }
-    return s;
-  };
-  html += section('可重做', state.redoStack, 'redo');
-  html += section('可撤销', state.undoStack, 'undo');
-  m.innerHTML = html || '<div class="history-empty">暂无编辑历史</div>';
-}
-
-function openHistoryMenu() {
-  const m = DOM.historyMenu;
-  if (!m || !DOM.historyBtn) return;
-  renderHistoryMenu();
-  const btnRect = DOM.historyBtn.getBoundingClientRect();
-  const anchor = DOM.historyBtn.closest('.panel-header') || DOM.historyBtn;
-  const r = anchor.getBoundingClientRect();
-  m.style.left = `${Math.max(8, Math.min(btnRect.left, window.innerWidth - 280))}px`;
-  m.style.top = `${r.bottom + 4}px`;
-  m.hidden = false;
-  historyMenuOpen = true;
-}
-
-function closeHistoryMenu() {
-  if (DOM.historyMenu) DOM.historyMenu.hidden = true;
-  historyMenuOpen = false;
-}
-
-function enterBlockEdit(block) {
-  if (state.rendering) return false; // 整篇渲染（含 Mermaid 异步窗口）期间禁止进入编辑
-  if (!block || !block.editable) return false;
-  if (state.editBlock === block) {
-    inlineEditor?.focus?.();
-    return true;
-  }
-  if (state.isConvertedPreview) {
-    setStatus('转换预览为只读，不能编辑', 'info');
-    return false;
-  }
-  closeHistoryMenu(); // 历史跳转会在编辑中丢未提交输入，进入编辑即关闭
-  // 先记下目标块内容与位置，再结束旧会话——旧会话若冻结过会整篇重渲染并清空块表，
-  // 传入的 block 可能成"孤儿"，必须在 finish 之后重新解析。
-  const targetRaw = state.rawText.slice(block.start, block.end);
-  const targetStart = block.start;
-  const prevEditEnd = state.editBlock ? state.editBlock.end : -1;
-  const prevLen = state.rawText.length;
-  if (state.editBlock) finishBlockEdit({ cancelled: false });
-  // 旧会话冻结过时 finish 会触发整篇重渲染（含 Mermaid 异步窗口）：等渲染收尾后再进编辑
-  if (state.rendering) return false;
-  // 旧会话提交可能改变旧块长度：目标块位于旧块之后时，起点需按相同差值平移
-  const expectedStart = (prevEditEnd !== -1 && targetStart >= prevEditEnd)
-    ? targetStart + (state.rawText.length - prevLen)
-    : targetStart;
-
-  const fresh = ensureBlocks();
-  let resolved = null;
-  let bestDist = Infinity;
-  for (const b of fresh) {
-    if (!b.editable) continue;
-    if (state.rawText.slice(b.start, b.end) === targetRaw) {
-      const dist = Math.abs(b.start - expectedStart);
-      if (dist < bestDist) { bestDist = dist; resolved = b; }
-    }
-  }
-  if (!resolved) { setStatus('块位置已变化，请重新双击编辑', 'warning'); return false; }
-  block = resolved;
-
-  const raw = state.rawText.slice(block.start, block.end);
-  state.editDomLineStart = block.lineStart;
-  state.editDomLineEnd = block.lineEnd;
-  const host = virtualSource.setEditRange({
-    lineStart: block.lineStart,
-    lineEnd: block.lineEnd,
-    visualRows: Math.max(3, block.lineEnd - block.lineStart + 1),
-    logicalLines: block.lineEnd - block.lineStart + 1,
-  });
-
-  state.editBlock = block;
-  state.editOriginal = raw;
-  state.editValue = raw;
-  state.editSnapshot = state.rawText;
-  state.editFreeze = null;
-  state.editFreezeEver = false;
-  if (DOM.editBadge) DOM.editBadge.classList.add('show');
-  setStatus('编辑中 · Ctrl+Enter 提交 · Esc 取消 · Ctrl+S 保存', 'info');
-  updateUndoRedoUI();
-
-  const editor = openInlineEdit({
-    host,
-    startLine: block.lineStart,
-    value: raw,
-    onChange: (value) => scheduleBlockPreview(value),
-    onResize: (visualRows, logicalLines) => virtualSource.updateEditRange({ visualRows, logicalLines }),
-    onDone: (result) => {
-      if (inlineEditor === editor) finishBlockEdit(result);
-    },
-  });
-  inlineEditor = editor;
-  return true;
-}
-
-function finishBlockEdit({ cancelled = false, value } = {}) {
-  const block = state.editBlock;
-  if (!block) return;
-  const index = state.blocks.indexOf(block);
-  const finalValue = typeof value === 'string'
-    ? value
-    : (inlineEditor ? inlineEditor.getValue() : state.editOriginal);
-  const snapshot = state.editSnapshot;
-  // 记录退出前的阅读位置，退出后恢复，避免定位跳变
-  const srcTop = DOM.sourceBody.scrollTop;
-  const rndTop = DOM.renderBody.scrollTop;
-  state.sourceScrollTop = srcTop;
-  state.renderScrollTop = rndTop;
-
-  if (blockPreviewTimer) {
-    clearTimeout(blockPreviewTimer);
-    blockPreviewTimer = null;
-  }
-
-  // 取消：整篇回到进入编辑前的快照
-  if (cancelled) {
-    discardEditSession();
-    state.rawText = snapshot;
-    renderMarkdown(state.rawText, state.currentFileName, { restoreScroll: true });
-    updateDirtyIndicator();
-    return;
-  }
-
-  // 清空块：确认后连同后面的分隔空行一起删掉
-  if (!String(finalValue).trim()) {
-    if (!window.confirm('删除这个块？')) {
-      discardEditSession();
-      state.rawText = snapshot;
-      renderMarkdown(state.rawText, state.currentFileName, { restoreScroll: true });
-      updateDirtyIndicator();
-      return;
-    }
-    if (index < 0) {
-      // 块已成孤儿：绝不回退到"删到文件尾"，恢复快照并提示
-      discardEditSession();
-      state.rawText = snapshot;
-      renderMarkdown(state.rawText, state.currentFileName, { restoreScroll: true });
-      updateDirtyIndicator();
-      setStatus('块位置已变化，未执行删除', 'warning');
-      return;
-    }
-    pushUndoSnapshot(snapshot, editLabel(block, '', state.editOriginal));
-    discardEditSession();
-    // 只删目标块及其紧随空白行：绝不吞掉块间的 def / html token（链接引用、脚注、原始 HTML）
-    state.rawText = deleteBlock(state.rawText, state.blocks, index);
-    renderMarkdown(state.rawText, state.currentFileName, { restoreScroll: true });
-    updateDirtyIndicator();
-    return;
-  }
-
-  // 结束动作可能落在防抖窗口内：先把最终值应用掉，避免丢最后一次输入
-  if (index >= 0) {
-    const current = state.rawText.slice(state.blocks[index].start, state.blocks[index].end);
-    if (finalValue !== current) {
-      state.editBlock = state.blocks[index];
-      applyBlockText(finalValue);
-    }
-  }
-
-  // wasFrozen 必须在终值应用之后判定：终值本身可能触发冻结（落单围栏/拆块等）
-  const wasFrozen = state.editFreezeEver || Boolean(state.editFreeze);
-  // 无实际改动的提交不入撤销栈，避免空操作浪费一步撤销
-  if (snapshot !== state.rawText) pushUndoSnapshot(snapshot, editLabel(block, finalValue, state.editOriginal));
-  discardEditSession();
-  virtualSource.setLines(state.rawText);
-  DOM.sourceBody.scrollTop = srcTop; // 保持退出前的阅读位置
-  virtualSource.refresh();
-  if (DOM.searchInput.value.trim()) performSearch(DOM.searchInput.value); // setLines 会清高亮，恢复搜索
-
-  if (wasFrozen) {
-    renderMarkdown(state.rawText, state.currentFileName, { restoreScroll: true });
-  }
-  updateDirtyIndicator();
-}
-
-/** 按需构建块索引，并在对齐成立时绑定预览元素 */
-function ensureBlocks() {
-  // 编辑中块表由 applyBlockText 增量维护，禁止中途重建导致 editBlock 变孤儿
-  if (state.editBlock) return state.blocks;
-  if (!state.blocksStale && state.blocks.length > 0 && state.blocksForText === state.rawText) return state.blocks;
-  state.blocks = buildBlocks(state.rawText);
-  state.blocksStale = false;
-  state.blocksForText = state.rawText;
-  if (state.blocks.length > 0 && state.blocks.length === state.lineMappings.length) {
-    let aligned = true;
-    for (let i = 0; i < state.blocks.length; i += 1) {
-      if (state.lineMappings[i].sourceLine !== state.blocks[i].lineStart) {
-        aligned = false;
-        break;
-      }
-    }
-    if (aligned) {
-      state.blocks.forEach((b, i) => { b.element = state.lineMappings[i].el; });
-    }
-  }
-  return state.blocks;
-}
-
-function undoBlockEdit() { jumpUndo(1); }
-
-function redoBlockEdit() { jumpRedo(1); }
 
 const reloadFileDebounced = debounce(async (file) => {
   if (!file) return;
   // 重载前收尾进行中的编辑会话，避免防抖窗口内的输入被静默丢弃；并复查脏状态
-  if (state.editBlock) finishBlockEdit({ cancelled: false });
+  if (state.editBlock) editSession.finishBlockEdit({ cancelled: false });
   if (state.rawText !== state.savedText) {
     const keepMine = window.confirm('文件已被外部修改。\n确定：保留我的改动（保存时覆盖）\n取消：重新加载磁盘内容（丢弃我的改动）');
     if (keepMine) {
@@ -1171,7 +802,7 @@ const reloadFileDebounced = debounce(async (file) => {
     if (gen !== loadGeneration) return;
     state.savedText = state.rawText;
     state.lastStamp = `${file.lastModified}:${file.size}`;
-    state.undoStack = []; state.redoStack = []; updateUndoRedoUI();
+    state.undoStack = []; state.redoStack = []; editSession.updateUndoRedoUI();
     updateDirtyIndicator();
   } catch (err) {
     if (gen !== loadGeneration) return;
@@ -1203,177 +834,6 @@ function renderKaTeX(root = DOM.content) {
   } catch (e) {
     console.warn('KaTeX 渲染失败:', e);
   }
-}
-
-async function renderMermaidBlocks(force = false) {
-  const ok = await ensureMermaid();
-  if (!ok || !mermaid?.render) return;
-
-  if (force) {
-    DOM.content.querySelectorAll('pre.mermaid-rendered').forEach((pre) => {
-      const src = pre.dataset.mermaidSource;
-      if (src == null) return;
-      pre.classList.remove('mermaid-rendered');
-      pre.classList.remove('mermaid-error-block');
-      pre.innerHTML = '';
-      const code = document.createElement('code');
-      code.className = 'language-mermaid';
-      code.textContent = src;
-      pre.appendChild(code);
-    });
-  }
-
-  const blocks = DOM.content.querySelectorAll('pre code.language-mermaid');
-  if (!blocks.length) return;
-
-  mermaid.initialize({
-    startOnLoad: false,
-    theme: state.isDark ? 'dark' : 'default',
-    securityLevel: 'strict',
-    // 关闭 mermaid 自带的错误图（否则失败时会往 body 里塞一个“Syntax error in text”覆盖界面）
-    suppressErrorRendering: true,
-  });
-
-  let idCounter = 0;
-  let blockIndex = 0;
-  for (const codeBlock of blocks) {
-    const pre = codeBlock.parentElement;
-    if (!pre || pre.classList.contains('mermaid-rendered')) continue;
-    const text = codeBlock.textContent.trim();
-    blockIndex++;
-    pre.dataset.mermaidSource = text;
-    const graphId = `mermaid-${Date.now()}-${++idCounter}`;
-    try {
-      const { svg } = await mermaid.render(graphId, text);
-      pre.classList.add('mermaid-rendered');
-      pre.innerHTML = '';
-      const container = document.createElement('div');
-      container.className = 'mermaid-container';
-      container.innerHTML = sanitizeMermaidSvg(svg);
-      trustedMermaidContainers.add(container); // 仅此类容器在导出时按原样回填
-      pre.appendChild(container);
-    } catch (e) {
-      console.warn('Mermaid 渲染失败:', e);
-      pre.classList.add('mermaid-rendered');
-      // 兜底：旧版本/未生效的 suppressErrorRendering 会留下 #d<graphId> 错误图，直接移除
-      document.getElementById('d' + graphId)?.remove();
-      document.getElementById(graphId)?.remove();
-      renderMermaidError(pre, text, e, findMermaidFenceLine(blockIndex));
-    }
-  }
-}
-
-/**
- * 在原文里找第 n（1-based）个 mermaid 围栏所在行号，用于把图块行号换算成文档行号。
- * @param {number} index
- * @returns {number} 行号；找不到返回 0
- */
-function findMermaidFenceLine(index) {
-  if (!index) return 0;
-  const lines = state.rawText.split('\n');
-  let seen = 0;
-  for (let i = 0; i < lines.length; i++) {
-    if (/^\s*(```|~~~)\s*mermaid\b/i.test(lines[i])) {
-      seen++;
-      if (seen === index) return i + 1;
-    }
-  }
-  return 0;
-}
-
-/**
- * 渲染 Mermaid 语法错误：不猜、不改写用户内容，只把定位信息摊开——
- * 原始报错 + 出错行（图块行号 / 文档行号）+ 常见原因与建议写法 + 完整图块源码。
- * @param {HTMLElement} pre 承载图块的 <pre>
- * @param {string} source 图块原文
- * @param {unknown} error mermaid 抛出的错误
- */
-function renderMermaidError(pre, source, error, fenceLine = 0) {
-  const message = String(typeof error === 'string' ? error : (error && error.message) || error || '未知错误');
-  const firstLine = message.split('\n')[0];
-  const parsed = message.match(/Parse error on line (\d+)/i);
-  const blockLine = parsed ? parseInt(parsed[1], 10) : 0;
-  const lines = source.split('\n');
-  const badLine = blockLine >= 1 && blockLine <= lines.length ? lines[blockLine - 1] : '';
-  const docLine = fenceLine && blockLine ? fenceLine + blockLine : 0;
-
-  // 高频原因：[] {} 标签里的 | ( ) 在 Mermaid 里是语法记号，需给标签内容加双引号
-  const hasSpecialInLabel = /\[[^\[\]]*[|()][^\[\]]*\]/.test(badLine);
-  const suggest = hasSpecialInLabel
-    ? badLine.replace(/\[([^\[\]]*)\]/g, (m, inner) => (/[|()]/.test(inner) ? '["' + inner.replace(/"/g, '') + '"]' : m))
-    : '';
-  const hint = hasSpecialInLabel
-    ? '标签 [ ] 里的 | ( ) 是 Mermaid 的语法记号，需要把标签内容用双引号包起来（例如 D["docx|xlsx"]）。'
-    : '常见原因：标签里的 | ( ) 等特殊字符未用双引号包裹，或节点/箭头的写法不符合当前 Mermaid 版本的语法。';
-
-  pre.classList.add('mermaid-error-block');
-  pre.innerHTML = '';
-
-  const box = document.createElement('div');
-  box.className = 'mermaid-error';
-
-  const title = document.createElement('div');
-  title.className = 'mermaid-error-title';
-  title.textContent = '⚠️ 图表渲染失败（Mermaid 语法错误）';
-  box.appendChild(title);
-
-  const msg = document.createElement('div');
-  msg.className = 'mermaid-error-msg';
-  msg.textContent = firstLine;
-  box.appendChild(msg);
-
-  if (badLine) {
-    const loc = document.createElement('div');
-    loc.className = 'mermaid-error-loc';
-    loc.textContent = docLine
-      ? `出错位置：图块第 ${blockLine} 行（文档第 ${docLine} 行）`
-      : `出错位置：图块第 ${blockLine} 行`;
-    box.appendChild(loc);
-
-    const lineEl = document.createElement('div');
-    lineEl.className = 'mermaid-error-line';
-    lineEl.textContent = badLine;
-    box.appendChild(lineEl);
-  }
-
-  const hintEl = document.createElement('div');
-  hintEl.className = 'mermaid-error-hint';
-  hintEl.textContent = '💡 ' + hint;
-  box.appendChild(hintEl);
-
-  if (suggest) {
-    const fix = document.createElement('div');
-    fix.className = 'mermaid-error-fix';
-    fix.append('建议写法：');
-    const fixCode = document.createElement('code');
-    fixCode.textContent = suggest.trim();
-    fix.appendChild(fixCode);
-    box.appendChild(fix);
-  }
-
-  const details = document.createElement('details');
-  details.className = 'mermaid-error-details';
-  const summary = document.createElement('summary');
-  summary.textContent = '查看图块源码';
-  const srcEl = document.createElement('div');
-  srcEl.className = 'mermaid-error-source';
-  srcEl.textContent = source;
-  const copyBtn = document.createElement('button');
-  copyBtn.type = 'button';
-  copyBtn.className = 'mermaid-error-copy';
-  copyBtn.textContent = '复制图块源码';
-  copyBtn.addEventListener('click', (ev) => {
-    ev.stopPropagation();
-    navigator.clipboard.writeText(source).then(() => {
-      copyBtn.textContent = '已复制';
-      setTimeout(() => { copyBtn.textContent = '复制图块源码'; }, 1500);
-    }).catch(() => setStatus('复制失败', 'error'));
-  });
-  details.append(summary, copyBtn, srcEl);
-  box.appendChild(details);
-
-  pre.appendChild(box);
-  console.warn(`Mermaid 语法错误定位：图块第 ${blockLine} 行${docLine ? `（文档第 ${docLine} 行）` : ''} - ${firstLine}`);
 }
 
 function assignMapping(el, elIdx, sourceLine, sourceEndLine) {
@@ -1482,63 +942,7 @@ function markRenderElements() {
   markRenderElementsFallback(topElements);
 }
 
-/** 标题文本 → 锚点 slug（保留中文，去掉控制字符与锚点特殊字符） */
-function slugifyHeading(text) {
-  return String(text ?? '').trim().toLowerCase()
-    .replace(/[\s\u0000-\u001f"<>#%+?]+/g, '-')
-    .replace(/^-+|-+$/g, '');
-}
 
-function generateToc() {
-  const allHeadings = DOM.content.querySelectorAll('h1,h2,h3,h4,h5,h6');
-  if (!allHeadings.length) {
-    DOM.tocItems.innerHTML = '<p style="font-size:12px;color:var(--text-secondary);opacity:0.7;">无标题</p>';
-    return;
-  }
-  const usedIds = new Set();
-  const tocHeadings = [];
-  // 生成/保留 id 前检查是否已被占用：既包括本次已分配的标题 id，
-  // 也包括页面外层固定容器（如 #toc、#content）的 id，避免标题与壳元素冲突
-  const isInsideContent = (el) => Boolean(el && el !== DOM.content && DOM.content.contains(el));
-  const isIdOccupied = (candidate) => {
-    if (usedIds.has(candidate)) return true;
-    const existingEl = document.getElementById(candidate);
-    // #content 自身 contains(#content) 为 true，需单独视为外层容器已占用
-    return Boolean(existingEl && !isInsideContent(existingEl));
-  };
-  allHeadings.forEach((hEl, i) => {
-    const existing = (hEl.id || '').trim();
-    let base;
-    if (existing && !/^heading-\d+$/.test(existing)) {
-      // 保留用户/历史语义化 id
-      base = existing;
-    } else {
-      // 根据标题文本生成 slug；空文本回退 heading-i
-      base = slugifyHeading(hEl.textContent) || `heading-${i}`;
-    }
-    let id = base;
-    let suffix = 1;
-    // 重名或与页面外层固定容器 id 冲突时追加 -1/-2 后缀
-    while (isIdOccupied(id)) {
-      id = `${base}-${suffix}`;
-      suffix += 1;
-    }
-    hEl.id = id;
-    usedIds.add(id);
-    if (/^h[1-3]$/i.test(hEl.tagName)) tocHeadings.push(hEl);
-  });
-  if (!tocHeadings.length) {
-    DOM.tocItems.innerHTML = '<p style="font-size:12px;color:var(--text-secondary);opacity:0.7;">无标题</p>';
-    return;
-  }
-  let html = '';
-  tocHeadings.forEach((hEl) => {
-    const lv = hEl.tagName.toLowerCase();
-    const href = `#${encodeURIComponent(hEl.id)}`;
-    html += `<a class="toc-item ${lv}" href="${escapeHtml(href)}">${escapeHtml(hEl.textContent)}</a>`;
-  });
-  DOM.tocItems.innerHTML = html;
-}
 
 /** 页内锚点跳转：decodeURIComponent + getElementById，避免 querySelector 遇特殊字符抛错 */
 function scrollToAnchorTarget(href) {
@@ -1637,6 +1041,8 @@ function setupImageLightbox(root = DOM.content) {
     // 恢复该图的反色状态（按 src 记忆）
     applySavedInvert(img);
 
+    if (img.dataset.lightboxBound === '1') return;
+
     // 悬停工具条：反色开关
     if (!wrap.querySelector('.img-toolbar')) {
       const toolbar = document.createElement('span');
@@ -1669,6 +1075,7 @@ function setupImageLightbox(root = DOM.content) {
         open(e);
       }
     });
+    img.dataset.lightboxBound = '1';
   });
 }
 
@@ -1788,7 +1195,7 @@ function navigateSearch(forward = true) {
 
 async function renderMarkdown(text, name, opts = {}) {
   // 渲染整篇会重建源码列表：先把未结束的就地编辑会话丢弃（不触发再次渲染）
-  if (state.editBlock) discardEditSession();
+  if (state.editBlock) editSession.discardEditSession();
   const gen = ++renderGeneration;
   state.rendering = true;
   state.rawText = String(text).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
@@ -1841,7 +1248,7 @@ async function renderMarkdown(text, name, opts = {}) {
     else console.warn('⚠️ KaTeX 未加载，数学公式不渲染');
 
     if (DOM.content.querySelector('pre code.language-mermaid')) {
-      await renderMermaidBlocks();
+      await mermaidCtl.renderMermaidBlocks();
     }
 
     // 重入保护：mermaid 异步期间若又开了编辑会话/又触发新渲染/文本已变，放弃本次收尾，
@@ -1851,7 +1258,7 @@ async function renderMarkdown(text, name, opts = {}) {
     virtualSource.setLines(text);
     // 渲染时一步完成块缓存与元素绑定，编辑阶段直接复用（不再清空块表）
     markRenderElements();
-    generateToc();
+    generateToc(DOM.content, DOM.tocItems);
     addCopyCodeButtons();
     setupImageLightbox();
     clearSearch();
@@ -1878,168 +1285,13 @@ async function renderMarkdown(text, name, opts = {}) {
     setStatus('渲染失败: ' + e.message, 'error');
     console.error(e);
   } finally {
-    if (gen === renderGeneration) state.rendering = false;
-    showLoading(false);
-  }
-}
-
-const MERMAID_BLOCKED_TAGS = new Set([
-  'script', 'iframe', 'object', 'embed', 'form', 'base', 'meta', 'link',
-  'set', 'animate', 'animatetransform', 'animatemotion', 'animatecolor', 'discard', 'mpath',
-]);
-const MERMAID_URL_ATTRS = new Set(['href', 'xlink:href', 'src', 'action', 'formaction', 'data']);
-
-/**
- * mermaid 生成的 SVG 单独做最小清理，不走 DOMPurify：
- * DOMPurify 在 SVG 命名空间下会删掉 foreignObject 内的 HTML 标签，图上的文字会整块丢失。
- * 净化规则：移除危险标签/事件属性/srcdoc；URL 属性先剥离控制字符与空白再校验协议，
- * 仅放行 http(s)、mailto 与相对/锚点地址，拒绝 javascript:/vbscript:/data:/blob: 等。
- */
-function sanitizeMermaidSvg(svgHtml) {
-  const tpl = document.createElement('template');
-  tpl.innerHTML = svgHtml;
-  tpl.content.querySelectorAll('*').forEach((el) => {
-    if (MERMAID_BLOCKED_TAGS.has(el.localName.toLowerCase())) {
-      el.remove();
-      return;
+    if (gen === renderGeneration) {
+      state.rendering = false;
+      showLoading(false);
+      // 本次渲染已收尾（gen 仍为当前世代）：补跑主题脏标记
+      mermaidCtl.maybeRerenderMermaidForTheme();
     }
-    for (const attr of Array.from(el.attributes)) {
-      const name = attr.name.toLowerCase();
-      if (name.startsWith('on') || name === 'srcdoc') {
-        el.removeAttribute(attr.name);
-      } else if (MERMAID_URL_ATTRS.has(name)) {
-        const cleanVal = (attr.value || '').replace(/[\u0000-\u0020\u007f]+/g, '').toLowerCase();
-        if (cleanVal.includes(':') && !/^(https?:|mailto:)/.test(cleanVal)) {
-          el.removeAttribute(attr.name);
-        }
-      }
-    }
-  });
-  return tpl.content.firstElementChild ? tpl.innerHTML : '';
-}
-
-function getExportableHtml() {
-  // 可信标记必须在 cloneNode 之前从原 DOM 读取：克隆节点是全新对象，WeakSet.has(clone) 恒为 false
-  const origContainers = Array.from(DOM.content.querySelectorAll('.mermaid-container'));
-  const trustedFlags = origContainers.map((el) => trustedMermaidContainers.has(el));
-  const clone = DOM.content.cloneNode(true);
-  // 清理仅预览才需要的交互控件，避免导出页出现裸露且点击无效的按钮
-  clone.querySelectorAll('.copy-code-btn, .img-toolbar, .mermaid-error-copy').forEach((el) => el.remove());
-  clone.querySelectorAll('.render-element').forEach((el) => {
-    el.classList.remove('render-element', 'highlighted');
-    el.removeAttribute('data-el-idx');
-  });
-  clone.querySelectorAll('[data-mermaid-source]').forEach((el) => {
-    el.removeAttribute('data-mermaid-source');
-    el.classList.remove('mermaid-rendered');
-  });
-
-  // 可信图块用带随机 nonce 的占位元素换出，净化其余内容后再用 DOM 节点回填；
-  // 用户 Markdown 伪造的 .mermaid-container 留在 clone 内交给 DOMPurify 清洗。
-  const nonce = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-  const mermaidSvgs = [];
-  const cloneContainers = Array.from(clone.querySelectorAll('.mermaid-container'));
-  cloneContainers.forEach((el, i) => {
-    if (trustedFlags[i] !== true) return;
-    mermaidSvgs.push({ index: i, svgHtml: el.outerHTML });
-    const slot = document.createElement('div');
-    slot.className = 'mermaid-slot';
-    slot.dataset.mermaidSlot = `${nonce}-${i}`;
-    el.replaceWith(slot);
-  });
-
-  if (!libReady.dompurify) {
-    return `<pre style="white-space:pre-wrap;">${escapeHtml(state.rawText)}</pre>`;
   }
-  const html = DOMPurify.sanitize(clone.innerHTML, {
-    ADD_ATTR: ['target', 'data-mermaid-slot'],
-    ADD_TAGS: ['details', 'summary'],
-  });
-  if (!mermaidSvgs.length) return html;
-
-  // 用 <template> 解析净化结果并 DOM replaceWith 回填：杜绝字符串 replace 的 $& 展开与 slot 抢占
-  const tpl = document.createElement('template');
-  tpl.innerHTML = html;
-  for (const { index, svgHtml } of mermaidSvgs) {
-    const slot = tpl.content.querySelector(`[data-mermaid-slot="${nonce}-${index}"]`);
-    if (!slot) continue;
-    const svgTpl = document.createElement('template');
-    svgTpl.innerHTML = sanitizeMermaidSvg(svgHtml);
-    const node = svgTpl.content.firstElementChild;
-    if (node) slot.replaceWith(node);
-    else slot.remove();
-  }
-  return tpl.innerHTML;
-}
-
-/** 导出页主题变量：跟随导出时的应用主题（浅色 / 暗色） */
-const EXPORT_THEME_VARS = {
-  light: ':root { color-scheme: light; --bg: #fff; --text: #333; --border: #eee; --code-bg: #f6f8fa; --link: #1a73e8; --quote-bg: #f8f9fa; --quote-text: #555; --cell-border: #e0e0e0; --th-bg: #f6f8fa; }',
-  dark: ':root { color-scheme: dark; --bg: #1a1a2e; --text: #e0e0e0; --border: #2a2a4a; --code-bg: #1c2333; --link: #4a9eff; --quote-bg: #1c2333; --quote-text: #aaa; --cell-border: #2a2a4a; --th-bg: #1c2333; }',
-};
-
-async function exportHTML() {
-  if (!state.rawText) { setStatus('没有可导出的内容', 'warning'); return; }
-  // 导出前收尾编辑会话并整篇重建，确保导出的是含最后输入的最新预览
-  if (state.editBlock) {
-    finishBlockEdit({ cancelled: false });
-    await renderMarkdown(state.rawText, state.currentFileName, {});
-  }
-  const htmlContent = getExportableHtml();
-  const dark = state.isDark;
-  let hljsCss = '';
-  let katexCss = '';
-  try {
-    const [a, b] = await Promise.all([
-      fetch(dark ? 'vendor/github-dark.min.css' : 'vendor/github.min.css').then((r) => (r.ok ? r.text() : '')),
-      fetch('vendor/katex.min.css').then((r) => (r.ok ? r.text() : '')),
-    ]);
-    hljsCss = a;
-    katexCss = b.replace(/url\(fonts\//g, 'url(https://cdn.jsdelivr.net/npm/katex@0.18.1/dist/fonts/');
-  } catch (_) { /* 离线导出仍可用内联基础样式 */ }
-
-  const fullHTML = `<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="color-scheme" content="${dark ? 'dark' : 'light'}">
-<title>Markdown 导出</title>
-<style>
-${EXPORT_THEME_VARS[dark ? 'dark' : 'light']}
-${hljsCss}
-${katexCss}
-body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; box-sizing: border-box; width: 100%; max-width: 1100px; margin: 0 auto; padding: clamp(20px, 4vw, 48px) clamp(16px, 5vw, 56px); line-height: 1.7; background: var(--bg); color: var(--text); }
-h1, h2, h3 { margin-top: 24px; margin-bottom: 12px; }
-h1 { border-bottom: 2px solid var(--border); padding-bottom: 8px; }
-h2 { border-bottom: 1px solid var(--border); padding-bottom: 4px; }
-code { background: var(--code-bg); padding: 2px 5px; border-radius: 3px; font-size: 13px; }
-pre { background: var(--code-bg); padding: 14px; border-radius: 6px; overflow-x: auto; margin-bottom: 14px; }
-pre code { background: none; padding: 0; }
-blockquote { border-left: 4px solid var(--link); padding: 6px 14px; margin: 14px 0; background: var(--quote-bg); color: var(--quote-text); }
-table { width: 100%; border-collapse: collapse; margin-bottom: 14px; }
-th, td { border: 1px solid var(--cell-border); padding: 6px 10px; }
-th { background: var(--th-bg); font-weight: 600; }
-img { max-width: 100%; border-radius: 4px; }
-svg { max-width: 100%; height: auto; }
-a { color: var(--link); }
-hr { border: none; border-top: 2px solid var(--border); margin: 20px 0; }
-.mermaid-container { text-align: center; margin: 14px 0; }
-</style>
-</head>
-<body>
-${htmlContent}
-</body>
-</html>`;
-
-  const blob = new Blob([fullHTML], { type: 'text/html' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = (state.currentFileName || 'document').replace(/\.(md|markdown|mdown|txt)$/i, '') + '.html';
-  a.click();
-  URL.revokeObjectURL(url);
-  setStatus('HTML 已导出（样式已内联）', 'success');
 }
 
 function bindEvents() {
@@ -2139,7 +1391,7 @@ function bindEvents() {
     const el = e.target.closest('.render-element');
     if (!el) return;
     const idx = Number(el.dataset.elIdx);
-    const block = ensureBlocks()[idx];
+    const block = editSession.ensureBlocks()[idx];
     // 只有块与元素确实绑定时才进入编辑；fallback 文档只滚动不编辑
     if (!block || !block.editable || block.element !== el) {
       if (block) syncCtl.withSyncDisabled(() => virtualSource.scrollToLine(block.lineStart));
@@ -2152,7 +1404,7 @@ function bindEvents() {
       setLayout('source', { persist: false });
     }
     syncCtl.withSyncDisabled(() => virtualSource.scrollToLine(block.lineStart));
-    enterBlockEdit(block);
+    editSession.enterBlockEdit(block);
   });
 
   const scrollSourceLineToRender = (lineNum) => {
@@ -2160,28 +1412,53 @@ function bindEvents() {
     const mapping = findMappingForSourceLine(state.lineMappings, lineNum);
     if (mapping) syncCtl.withSyncDisabled(() => scrollRenderToMapping(mapping, lineNum));
   };
-  /** 取源码行在“当前文档”中的真实行号；编辑中先同步收尾，避免 blur setTimeout 竞态 */
+  /**
+   * 以稳定的 data-line（原始逻辑行）为锚点；编辑中先同步收尾，避免 blur setTimeout 竞态。
+   * finishBlockEdit 前记录旧编辑块跨度，提交后若目标位于旧块之后，
+   * 按“新块行数 − 旧块行数”平移目标行号（块表已失效时按整篇行数差平移，覆盖删除情形）。
+   * 触发整篇重渲染（state.rendering）时返回 null，调用方直接放弃旧行号操作。
+   */
   const resolveSourceLineTarget = (lineDiv) => {
-    const targetLine = parseInt(lineDiv.dataset.displayLine || lineDiv.dataset.line, 10);
-    if (state.editBlock) finishBlockEdit({ cancelled: false });
-    return targetLine;
+    const rawLine = parseInt(lineDiv.dataset.line, 10);
+    if (!Number.isFinite(rawLine)) return null;
+    if (!state.editBlock) return rawLine;
+    const oldBlock = state.editBlock;
+    const oldSpan = oldBlock.lineEnd - oldBlock.lineStart + 1;
+    const oldIndex = state.blocks.indexOf(oldBlock);
+    const totalBefore = state.rawText.split('\n').length;
+    editSession.finishBlockEdit({ cancelled: false });
+    if (state.rendering) return null;
+    if (rawLine <= oldBlock.lineEnd) return rawLine;
+    const newBlock = oldIndex >= 0 ? state.blocks[oldIndex] : null;
+    if (newBlock && newBlock.lineStart === oldBlock.lineStart) {
+      return rawLine + ((newBlock.lineEnd - newBlock.lineStart + 1) - oldSpan);
+    }
+    // 旧块被删除/拆分导致块表失效：仅本次编辑改变文档，按整篇行数差平移
+    return rawLine + (state.rawText.split('\n').length - totalBefore);
   };
   DOM.sourceCode.addEventListener('click', (e) => {
     const lineDiv = e.target.closest('.source-line');
     if (!lineDiv) return;
-    scrollSourceLineToRender(resolveSourceLineTarget(lineDiv));
+    const lineNum = resolveSourceLineTarget(lineDiv);
+    if (state.rendering || !Number.isFinite(lineNum)) return;
+    scrollSourceLineToRender(lineNum);
   });
   DOM.sourceCode.addEventListener('dblclick', (e) => {
-    const lineDiv = e.target.closest('.source-line');
+    let lineDiv = e.target.closest('.source-line');
     if (!lineDiv) return;
+    if (!lineDiv.isConnected) {
+      // 首次 click 的收尾已重绘行列表，旧节点被 detach：按 data-line 重新查询
+      const fresh = DOM.sourceCode.querySelector(`.source-line[data-line="${lineDiv.dataset.line}"]`);
+      if (!fresh) return;
+      lineDiv = fresh;
+    }
     const lineNum = resolveSourceLineTarget(lineDiv);
-    if (Number.isFinite(lineNum)) {
-      const block = blockAtLine(ensureBlocks(), lineNum);
-      if (block && block.editable && !state.isConvertedPreview) {
-        e.preventDefault();
-        enterBlockEdit(block);
-        return;
-      }
+    if (state.rendering || !Number.isFinite(lineNum)) return;
+    const block = blockAtLine(editSession.ensureBlocks(), lineNum);
+    if (block && block.editable && !state.isConvertedPreview) {
+      e.preventDefault();
+      editSession.enterBlockEdit(block);
+      return;
     }
     scrollSourceLineToRender(lineNum);
   });
@@ -2193,29 +1470,29 @@ function bindEvents() {
     scrollToAnchorTarget(tocItem.getAttribute('href') || '');
   });
 
-  DOM.undoBtn.addEventListener('click', () => undoBlockEdit());
-  DOM.redoBtn.addEventListener('click', () => redoBlockEdit());
+  DOM.undoBtn.addEventListener('click', () => editSession.undoBlockEdit());
+  DOM.redoBtn.addEventListener('click', () => editSession.redoBlockEdit());
   DOM.historyBtn.addEventListener('click', (e) => {
     e.stopPropagation();
-    if (historyMenuOpen) closeHistoryMenu(); else openHistoryMenu();
+    if (editSession.isHistoryMenuOpen()) editSession.closeHistoryMenu(); else editSession.openHistoryMenu();
   });
   DOM.historyMenu.addEventListener('click', (e) => {
     const item = e.target.closest('.history-item');
     if (!item) return;
     const steps = Number(item.dataset.steps) || 1;
-    if (item.dataset.kind === 'undo') jumpUndo(steps); else jumpRedo(steps);
-    closeHistoryMenu();
+    if (item.dataset.kind === 'undo') editSession.jumpUndo(steps); else editSession.jumpRedo(steps);
+    editSession.closeHistoryMenu();
   });
   document.addEventListener('click', (e) => {
-    if (historyMenuOpen && !DOM.historyMenu.contains(e.target) && !DOM.historyBtn.contains(e.target)) {
-      closeHistoryMenu();
+    if (editSession.isHistoryMenuOpen() && !DOM.historyMenu.contains(e.target) && !DOM.historyBtn.contains(e.target)) {
+      editSession.closeHistoryMenu();
     }
   });
 
   DOM.copyBtn.addEventListener('click', () => {
     if (!state.rawText) { setStatus('没有可复制的内容', 'warning'); return; }
     // 复制前收尾编辑会话，确保复制的是含最后输入的源码
-    if (state.editBlock) finishBlockEdit({ cancelled: false });
+    if (state.editBlock) editSession.finishBlockEdit({ cancelled: false });
     navigator.clipboard.writeText(state.rawText).then(() => {
       DOM.copyBtn.textContent = '✅ 已复制';
       DOM.copyBtn.classList.add('copied');
@@ -2229,7 +1506,7 @@ function bindEvents() {
 
   DOM.copyHtmlBtn.addEventListener('click', async () => {
     if (!state.rawText) { setStatus('没有可导出的内容', 'warning'); return; }
-    await exportHTML();
+    await exportHTML({ state, contentEl: DOM.content, hasDomPurify: libReady.dompurify, finishEdit: (...a) => editSession.finishBlockEdit(...a), renderMarkdown: (...a) => renderMarkdown(...a), setStatus: (...a) => setStatus(...a), trustedContainers: trustedMermaidContainers });
     DOM.copyHtmlBtn.textContent = '✅ 已导出';
     DOM.copyHtmlBtn.classList.add('copied');
     setTimeout(() => {
@@ -2295,8 +1572,8 @@ function bindEvents() {
   }, 200));
 
   document.addEventListener('keydown', (e) => {
-    if (historyMenuOpen && e.key === 'Escape') {
-      closeHistoryMenu();
+    if (editSession.isHistoryMenuOpen() && e.key === 'Escape') {
+      editSession.closeHistoryMenu();
       return;
     }
     if (DOM.lightbox.classList.contains('show') && e.key === 'Escape') {
@@ -2335,18 +1612,18 @@ function bindEvents() {
       if (e.key.toLowerCase() === 'z' && !e.shiftKey) {
         if (state.editBlock) return; // 编辑态内保持原生文本撤销
         e.preventDefault();
-        undoBlockEdit();
+        editSession.undoBlockEdit();
         return;
       }
       if ((e.key.toLowerCase() === 'z' && e.shiftKey) || e.key.toLowerCase() === 'y') {
         if (state.editBlock) return; // 编辑态内保持原生文本重做
         e.preventDefault();
-        redoBlockEdit();
+        editSession.redoBlockEdit();
         return;
       }
       if (e.key.toLowerCase() === 's') {
         e.preventDefault();
-        if (e.shiftKey) exportHTML();
+        if (e.shiftKey) exportHTML({ state, contentEl: DOM.content, hasDomPurify: libReady.dompurify, finishEdit: (...a) => editSession.finishBlockEdit(...a), renderMarkdown: (...a) => renderMarkdown(...a), setStatus: (...a) => setStatus(...a), trustedContainers: trustedMermaidContainers });
         else saveCurrentFile();
       }
       if (e.key === '\\' || e.key === '|') {
@@ -2358,8 +1635,8 @@ function bindEvents() {
 
   window.addEventListener('beforeunload', (e) => {
     if (state.isConvertedPreview) return;
-    const editingDirty = state.editBlock && inlineEditor
-      && inlineEditor.getValue() !== state.editOriginal;
+    const editingDirty = state.editBlock && editSession.getInlineEditor()
+      && editSession.getInlineEditor().getValue() !== state.editOriginal;
     if (state.currentFileName && (state.rawText !== state.savedText || state.diskDiverged || editingDirty)) {
       e.preventDefault();
       e.returnValue = '';

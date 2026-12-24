@@ -32,19 +32,12 @@ export function ensureMermaid() {
     function finish(ok) {
       if (ok && typeof mermaid !== 'undefined') {
         libReady.mermaid = true;
-        try {
-          mermaid.initialize({
-            startOnLoad: false,
-            theme: 'default',
-            securityLevel: 'strict',
-            suppressErrorRendering: true,
-          });
-        } catch (e) {
-          console.warn('Mermaid 初始化失败:', e);
-        }
+        // 不在此处 initialize：统一由 app.js 的 renderMermaidBlocks() 在批次开始时
+        // 按当前主题快照初始化一次，避免双重初始化竞态
         resolve(true);
       } else {
         libReady.mermaid = false;
+        mermaidLoadPromise = null; // 允许后续重试加载
         console.warn('⚠️ Mermaid 未加载，图表不渲染');
         resolve(false);
       }

@@ -54,14 +54,12 @@ export function openInlineEdit({ host, startLine, value, onChange, onResize, onD
   let perLineRows = [];
   let logicalLines = initialLines;
 
-  function contentWidth() {
-    const cs = getComputedStyle(input);
+  function contentWidth(cs) {
     return Math.max(1, input.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight));
   }
 
   /** 量一个逻辑行软换行后占几个视觉行 */
-  function measureLineRows(line, width) {
-    const cs = getComputedStyle(input);
+  function measureLineRows(line, width, cs) {
     mirror.style.width = `${width}px`;
     mirror.style.fontFamily = cs.fontFamily;
     mirror.style.fontSize = cs.fontSize;
@@ -77,9 +75,10 @@ export function openInlineEdit({ host, startLine, value, onChange, onResize, onD
   }
 
   function computeLayout() {
-    const width = contentWidth();
+    const cs = getComputedStyle(input);
+    const width = contentWidth(cs);
     const lines = input.value.split('\n');
-    perLineRows = lines.map((l) => measureLineRows(l, width));
+    perLineRows = lines.map((l) => measureLineRows(l, width, cs));
     logicalLines = lines.length;
     const rawVisual = perLineRows.reduce((a, b) => a + b, 0);
     return { rawVisual, logicalLines };
@@ -140,6 +139,15 @@ export function openInlineEdit({ host, startLine, value, onChange, onResize, onD
     emitChange();
   });
   /** 对选区覆盖的行按行缩进/反缩进 */
+  function replaceRange(text, start, end, selectMode) {
+    if (typeof input.setRangeText === 'function') {
+      input.setRangeText(text, start, end, selectMode);
+    } else {
+      input.value = input.value.slice(0, start) + text + input.value.slice(end);
+      input.selectionStart = input.selectionEnd = start + text.length;
+    }
+  }
+
   function indentLines(outdent) {
     const val = input.value;
     const s = input.selectionStart;
@@ -159,7 +167,7 @@ export function openInlineEdit({ host, startLine, value, onChange, onResize, onD
       totalRemoved += n;
       return l.slice(n);
     }).join('\n');
-    input.value = val.slice(0, lineStart) + newSeg + val.slice(blockEnd);
+    replaceRange(newSeg, lineStart, blockEnd, 'end');
     const ns = Math.max(lineStart, s + (outdent ? -firstRemoved : 1));
     input.selectionStart = ns;
     input.selectionEnd = Math.max(ns, epos + (outdent ? -totalRemoved : lines.length));
@@ -175,14 +183,12 @@ export function openInlineEdit({ host, startLine, value, onChange, onResize, onD
     const s = input.selectionStart;
     const epos = input.selectionEnd;
     if (!outdent && s === epos) {
-      input.value = val.slice(0, s) + '\t' + val.slice(s);
-      input.selectionStart = input.selectionEnd = s + 1;
+      replaceRange('\t', s, s, 'end');
     } else if (outdent && s === epos) {
       const m = /(\t| {1,2})$/.exec(val.slice(0, s));
       if (m) {
         const at = s - m[0].length;
-        input.value = val.slice(0, at) + val.slice(s);
-        input.selectionStart = input.selectionEnd = at;
+        replaceRange('', at, s, 'end');
       } else {
         indentLines(true);
       }

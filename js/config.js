@@ -16,6 +16,8 @@ export const CONFIG = {
   SOURCE_LINE_HEIGHT: 22,
   SOURCE_OVERSCAN: 16,
   MERMAID_SRC: 'vendor/mermaid.min.js',
+  // 需与 vendor/VERSIONS 中的 katex 版本同步
+  KATEX_VERSION: '0.18.1',
   ANYDOC_EXTENSIONS: ['.doc', '.docx', '.docm', '.ppt', '.pptx', '.pptm', '.ppsx',
     '.ppsm', '.xls', '.xlsx', '.xlsm', '.xlsb', '.odt', '.ods', '.odp',
     '.rtf', '.epub', '.csv', '.pdf'],

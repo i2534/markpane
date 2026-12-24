@@ -16,6 +16,7 @@ const DB_NAME = 'md-renderer-fs';
 const DB_VERSION = 1;
 const HANDLE_STORE = 'handles';
 const LAST_HANDLE_KEY = 'last-file-handle';
+let dbPromise = null;
 
 /** File System Access API 是否可用 */
 export function isFsSupported() {
@@ -24,11 +25,13 @@ export function isFsSupported() {
 }
 
 function openDb() {
-  return new Promise((resolve, reject) => {
-    if (!('indexedDB' in window)) {
-      reject(new Error('indexedDB 不可用'));
-      return;
-    }
+  if (dbPromise) return dbPromise;
+  if (!('indexedDB' in window)) {
+    dbPromise = null;
+    return Promise.reject(new Error('indexedDB 不可用'));
+  }
+  let p;
+  p = new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
@@ -36,9 +39,20 @@ function openDb() {
         db.createObjectStore(HANDLE_STORE);
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onclose = () => { if (dbPromise === p) dbPromise = null; };
+      db.onversionchange = () => { db.close(); if (dbPromise === p) dbPromise = null; };
+      resolve(db);
+    };
+    req.onerror = () => {
+      if (dbPromise === p) dbPromise = null;
+      reject(req.error);
+    };
   });
+  dbPromise = p;
+  p.catch(() => { if (dbPromise === p) dbPromise = null; });
+  return p;
 }
 
 async function getLastFileHandle() {

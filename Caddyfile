@@ -34,10 +34,17 @@
 #           X-Content-Type-Options nosniff
 #           Referrer-Policy strict-origin-when-cross-origin
 #           X-Frame-Options SAMEORIGIN
+#           Cache-Control "no-cache"
 #           Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-eval' blob:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob: https: http:; connect-src 'self'; base-uri 'self'; form-action 'self'"
 #       }
-#       @mdAssets path /md/vendor/* /md/css/* /md/js/*
-#       header @mdAssets Cache-Control "public, max-age=604800"
+#       # 注意：path 匹配器作用于原始请求 URI（/s/md/...），而非 strip_prefix 后的路径。
+#       # 仅带版本号的 vendor 静态资源可长缓存；anydoc（无版本号）与 JS/CSS 保持 no-cache。
+#       @mdVersioned path /s/md/vendor/*
+#       header @mdVersioned Cache-Control "public, max-age=86400, must-revalidate"
+#       @mdAnydoc path /s/md/vendor/anydoc/*
+#       header @mdAnydoc Cache-Control "no-cache"
+#       @mdCode path /s/md/js/* /s/md/css/*
+#       header @mdCode Cache-Control "no-cache"
 #       file_server { browse off }
 #   }
 
