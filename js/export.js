@@ -14,7 +14,7 @@ export function getExportableHtml({ contentEl, rawText, hasDomPurify, trustedCon
   const trustedFlags = origContainers.map((el) => trustedContainers.has(el));
   const clone = contentEl.cloneNode(true);
   // 清理仅预览才需要的交互控件，避免导出页出现裸露且点击无效的按钮
-  clone.querySelectorAll('.copy-code-btn, .img-toolbar, .mermaid-error-copy').forEach((el) => el.remove());
+  clone.querySelectorAll('.copy-code-btn, .img-toolbar, .mermaid-error-copy, .mermaid-toolbar').forEach((el) => el.remove());
   clone.querySelectorAll('.render-element').forEach((el) => {
     el.classList.remove('render-element', 'highlighted');
     el.removeAttribute('data-el-idx');
@@ -31,6 +31,13 @@ export function getExportableHtml({ contentEl, rawText, hasDomPurify, trustedCon
   const cloneContainers = Array.from(clone.querySelectorAll('.mermaid-container'));
   cloneContainers.forEach((el, i) => {
     if (trustedFlags[i] !== true) return;
+    // 1:1 模式的内联原始宽高在静态导出页会溢出：克隆中恢复适应样式（容器 overflow-x:auto 兜底横向滚动）
+    if (el.classList.contains('mermaid-actual')) {
+      el.classList.remove('mermaid-actual');
+      el.classList.add('mermaid-fit');
+      const svg = el.querySelector('svg');
+      if (svg) { svg.style.maxWidth = '100%'; svg.style.width = ''; svg.style.height = 'auto'; }
+    }
     mermaidSvgs.push({ index: i, svgHtml: el.outerHTML });
     const slot = document.createElement('div');
     slot.className = 'mermaid-slot';
@@ -109,7 +116,8 @@ img { max-width: 100%; border-radius: 4px; }
 svg { max-width: 100%; height: auto; }
 a { color: var(--link); }
 hr { border: none; border-top: 2px solid var(--border); margin: 20px 0; }
-.mermaid-container { text-align: center; margin: 14px 0; }
+.mermaid-container { text-align: center; margin: 14px 0; overflow-x: auto; }
+.mermaid-container.mermaid-fit svg { max-width: 100%; height: auto; }
 </style>
 </head>
 <body>

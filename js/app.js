@@ -99,6 +99,7 @@ const DOM = {
   syncScrollBtn: document.getElementById('syncScrollBtn'),
   aboutBtn: document.getElementById('aboutBtn'),
   aboutPanel: document.getElementById('aboutPanel'),
+  appVersion: document.getElementById('appVersion'),
   aboutClose: document.getElementById('aboutClose'),
   lightHljs: document.getElementById('lightHljs'),
   darkHljs: document.getElementById('darkHljs'),
@@ -1726,6 +1727,8 @@ function bindEvents() {
   }, 200));
 
   document.addEventListener('keydown', (e) => {
+    // Mermaid 全屏灯箱优先：Esc 关闭、+ / − 缩放、0 重置为适应（关闭后恢复焦点在 mermaid.js 内处理）
+    if (mermaidCtl.handleMermaidLightboxKey(e)) return;
     if (editSession.isHistoryMenuOpen() && e.key === 'Escape') {
       editSession.closeHistoryMenu();
       return;
@@ -1827,6 +1830,8 @@ function bindEvents() {
 }
 
 function init() {
+  if (DOM.appVersion) DOM.appVersion.textContent = 'v' + CONFIG.APP_VERSION;
+  console.info('[markpane v' + CONFIG.APP_VERSION + '] initialized');
   const savedTheme = localStorage.getItem('md-renderer-theme');
   if (savedTheme === 'dark' || savedTheme === 'light') {
     applyTheme(savedTheme === 'dark');

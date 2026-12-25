@@ -115,6 +115,7 @@
 <div class="about-panel" id="aboutPanel" role="dialog" aria-label="关于 Markpane" aria-hidden="true">
   <div class="about-head">
     <strong>ℹ️ 关于 Markpane</strong>
+    <span class="about-version" id="appVersion"></span>
     <button type="button" class="about-close" id="aboutClose" aria-label="关闭关于面板">✕</button>
   </div>
 
@@ -151,6 +152,21 @@
 <div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-hidden="true" aria-label="图片预览">
   <button type="button" class="lightbox-close" id="lightboxClose" aria-label="关闭图片预览">&times;</button>
   <img class="lightbox-img" id="lightboxImg" alt="预览">
+</div>
+
+<div id="mermaidLightbox" role="dialog" aria-modal="true" aria-hidden="true" aria-label="Mermaid 图表全屏预览">
+  <div class="mermaid-lightbox-bar">
+    <button type="button" id="mermaidZoomOut" aria-label="缩小">−</button>
+    <span class="mermaid-lightbox-zoom" id="mermaidZoomLabel" aria-live="polite">100%</span>
+    <button type="button" id="mermaidZoomIn" aria-label="放大">+</button>
+    <button type="button" id="mermaidZoomActual" aria-label="按原始大小显示">1:1</button>
+    <button type="button" id="mermaidZoomFit" aria-label="适应视口">适应</button>
+    <span class="mermaid-lightbox-spacer"></span>
+    <button type="button" id="mermaidLightboxClose" aria-label="关闭全屏预览">✕</button>
+  </div>
+  <div class="mermaid-lightbox-stage" id="mermaidStage">
+    <div class="mermaid-lightbox-canvas" id="mermaidCanvas"></div>
+  </div>
 </div>
 
 <div class="drop-overlay" id="dropOverlay" aria-hidden="true">松开以打开文档文件</div>

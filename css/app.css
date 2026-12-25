@@ -598,25 +598,72 @@ body {
 #content hr { border: none; border-top: 2px solid var(--border); margin: 20px 0; }
 #content .hljs { background: transparent; }
 
-/* Mermaid 容器 */
+/* Mermaid 已渲染：去掉 <pre> 灰底外框，避免与容器白底卡片双层嵌套（与错误块对齐） */
+#content pre.mermaid-rendered {
+  background: transparent;
+  padding: 0;
+  overflow: visible;
+  margin: 0 0 14px;
+}
+/* Mermaid 容器：单层卡片，滚动条在容器内 */
 .mermaid-container {
+  position: relative;
   background: var(--card-bg);
   border: 1px solid var(--border);
   border-radius: 6px;
   padding: 16px;
-  margin-bottom: 14px;
+  margin-bottom: 0;
   text-align: center;
-  overflow-x: auto;
+  overflow: auto;
 }
-.mermaid-container svg { max-width: 100%; }
+/* 适应模式（默认）：缩放到容器宽度内，居中 */
+.mermaid-container.mermaid-fit svg { max-width: 100%; height: auto; }
+/* 1:1 原始大小模式：按 viewBox 原始宽高展示，容器内横/纵滚动 */
+.mermaid-container.mermaid-actual { text-align: left; }
+.mermaid-container.mermaid-actual svg {
+  max-width: none !important;
+  width: auto;
+  height: auto;
+}
 /* 暗色下：mermaid dark 主题节点接近 #1f2020，与 card-bg 对比度低，
    改用更深的专用背景（与源码面板一致），让节点/描边/文字更清晰 */
 [data-theme="dark"] .mermaid-container {
   background: #0d1117;
   border-color: #1f2328;
 }
+/* Mermaid 右上角轻量工具条：平时半透明不遮挡图表，悬停/聚焦更清晰 */
+.mermaid-toolbar {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 2;
+  display: flex;
+  gap: 4px;
+  opacity: 0.45;
+  transition: opacity 0.15s ease;
+}
+.mermaid-container:hover .mermaid-toolbar,
+.mermaid-container:focus-within .mermaid-toolbar,
+.mermaid-toolbar:focus-within { opacity: 1; }
+.mermaid-toolbar button {
+  padding: 3px 9px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text);
+  background: var(--card-bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  cursor: pointer;
+}
+.mermaid-toolbar button:hover { border-color: var(--primary); color: var(--primary); }
+.mermaid-toolbar button.active {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #fff;
+}
+.mermaid-toolbar button:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
 /* Mermaid 语法错误：只读展示（报错 + 出错行 + 文档行号 + 建议写法 + 图块源码） */
-pre.mermaid-error-block {
+#content pre.mermaid-error-block {
   background: transparent;
   padding: 0;
   overflow: visible;
@@ -952,6 +999,17 @@ pre.mermaid-error-block {
   border-radius: 4px;
 }
 .about-close:hover { background: var(--code-bg); color: var(--text); }
+.about-version {
+  margin-left: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: var(--code-bg);
+  border-radius: 999px;
+  padding: 1px 8px;
+  line-height: 1.6;
+  white-space: nowrap;
+}
 .about-panel .about-desc { margin-bottom: 4px; }
 .about-panel h4 {
   margin: 10px 0 4px;
@@ -1029,6 +1087,62 @@ pre.mermaid-error-block {
   transition: opacity 0.2s;
 }
 .lightbox-close:hover { opacity: 1; }
+
+/* ========== Mermaid 全屏缩放平移灯箱 ========== */
+#mermaidLightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 1100;
+  display: none;
+  flex-direction: column;
+  background: var(--bg, #fff);
+  color: var(--text, #333);
+  cursor: default;
+}
+#mermaidLightbox.show { display: flex; }
+[data-theme="dark"] #mermaidLightbox { background: #0d1117; }
+.mermaid-lightbox-bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border, #eee);
+}
+.mermaid-lightbox-bar button {
+  padding: 4px 12px;
+  font-size: 13px;
+  color: var(--text, #333);
+  background: var(--card-bg, #fff);
+  border: 1px solid var(--border, #ddd);
+  border-radius: 4px;
+  cursor: pointer;
+}
+.mermaid-lightbox-bar button:hover { border-color: var(--primary, #1a73e8); color: var(--primary, #1a73e8); }
+.mermaid-lightbox-bar button:focus-visible { outline: 2px solid var(--primary, #1a73e8); outline-offset: 1px; }
+.mermaid-lightbox-zoom {
+  min-width: 52px;
+  text-align: center;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary, #666);
+}
+.mermaid-lightbox-spacer { flex: 1; }
+.mermaid-lightbox-stage {
+  position: relative;
+  flex: 1;
+  overflow: hidden;
+  cursor: grab;
+  touch-action: none;
+}
+.mermaid-lightbox-stage.dragging { cursor: grabbing; }
+.mermaid-lightbox-canvas {
+  position: absolute;
+  left: 0; top: 0;
+  transform-origin: 0 0;
+  will-change: transform;
+}
+.mermaid-lightbox-canvas svg { display: block; max-width: none !important; }
 
 /* ========== 响应式 ========== */
 @media (max-width: 900px) {
