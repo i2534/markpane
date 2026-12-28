@@ -1,6 +1,6 @@
 import { CONFIG } from './config.js';
 import { debounce, escapeHtml, isTypingTarget } from './utils.js';
-import { libReady } from './deps.js';
+import { libReady, ensureKaTeX, hasMathDelimiters } from './deps.js';
 import {
   getTopLevelBlockElements,
   tokenMatchesDom,
@@ -11,13 +11,11 @@ import {
 import { createVirtualSource } from './virtual-source.js';
 import { createSyncScrollController } from './sync-scroll.js';
 import { isFsSupported, openFileFromPicker, createFileWatcher, saveFileHandle } from './file-system.js';
-import { convertToMarkdown, warmUpAnyDoc, isAnyDocEngineReady, formatForFileName, describeAnyDocError } from './anydoc-loader.js';
 import { registerServiceWorker, initFileHandling } from './pwa.js';
 import { blockAtLine } from './blocks.js';
 import { createMermaidController, trustedMermaidContainers } from './mermaid.js';
 import { generateToc } from './toc.js';
 import { createEditSession } from './edit-session.js';
-import { exportHTML } from './export.js';
 import { detectBom, detectEol, detectLineBreaks, encodeForWrite, saveToHandle } from './save.js';
 
 const state = {
@@ -539,7 +537,11 @@ async function loadNonMarkdownFile(file, handle, opts = {}) {
   const gen = opts.gen ?? ++loadGeneration;
   setProgress(true, '正在读取文件...');
   let phaseTimer = null;
+  // anydoc-loader 按需动态加载：纯 Markdown 场景不拉取 6.4 MB wasm
+  let describeAnyDocError = null;
   try {
+    const { convertToMarkdown, isAnyDocEngineReady, formatForFileName, describeAnyDocError: describeError } = await import('./anydoc-loader.js');
+    describeAnyDocError = describeError;
     const startTs = Date.now();
     const bytes = new Uint8Array(await file.arrayBuffer());
     if (gen !== loadGeneration) return;
@@ -590,7 +592,8 @@ async function loadNonMarkdownFile(file, handle, opts = {}) {
     if (gen !== loadGeneration) return;
     setProgress(false);
     console.error('AnyDoc 转换失败:', e);
-    setStatus(describeAnyDocError(e), 'error', { persist: true });
+    // 动态 import 失败时 describeAnyDocError 尚未加载，做安全降级
+    setStatus(describeAnyDocError ? describeAnyDocError(e) : '文档转换失败: ' + ((e && e.message) || '未知错误'), 'error', { persist: true });
   } finally {
     if (phaseTimer) { clearInterval(phaseTimer); phaseTimer = null; }
     if (gen === loadGeneration) setProgress(false);
@@ -899,7 +902,7 @@ function renderBlockOnly(block, raw) {
       }
     });
   }
-  renderKaTeX(next);
+  renderKaTeX(next, raw);
   addCopyCodeButtons(next);
   setupImageLightbox(next);
   decorateExternalLinks(next);
@@ -970,8 +973,7 @@ const reloadConvertedDebounced = debounce(async (file, handle) => {
   await loadNonMarkdownFile(file, handle, { restoreScroll: true });
 }, RELOAD_DEBOUNCE_MS);
 
-function renderKaTeX(root = DOM.content) {
-  if (!libReady.katex) return;
+function renderKaTeXNow(root) {
   try {
     renderMathInElement(root, {
       delimiters: [
@@ -985,6 +987,24 @@ function renderKaTeX(root = DOM.content) {
   } catch (e) {
     console.warn('KaTeX 渲染失败:', e);
   }
+}
+
+/**
+ * 渲染公式：无分隔符时不加载 KaTeX；已就绪则同步渲染，
+ * 否则按需加载后补渲染（加载期间节点已脱离 DOM 则放弃）。
+ * @param {Element} [root]
+ * @param {string} [sourceText] 判定是否含公式的原文（默认当前全文）
+ * @returns {Promise<void>}
+ */
+async function renderKaTeX(root = DOM.content, sourceText = state.rawText) {
+  if (!hasMathDelimiters(sourceText)) return;
+  if (libReady.katex && typeof renderMathInElement !== 'undefined') {
+    renderKaTeXNow(root);
+    return;
+  }
+  const ok = await ensureKaTeX();
+  if (!ok || !root.isConnected) return;
+  renderKaTeXNow(root);
 }
 
 function assignMapping(el, elIdx, sourceLine, sourceEndLine) {
@@ -1396,8 +1416,7 @@ async function renderMarkdown(text, name, opts = {}) {
       });
     }
 
-    if (libReady.katex) renderKaTeX();
-    else console.warn('⚠️ KaTeX 未加载，数学公式不渲染');
+    await renderKaTeX(DOM.content, text);
 
     if (DOM.content.querySelector('pre code.language-mermaid')) {
       await mermaidCtl.renderMermaidBlocks();
@@ -1428,7 +1447,7 @@ async function renderMarkdown(text, name, opts = {}) {
     if (!libReady.dompurify) {
       setStatus('安全净化库未加载，已拒绝渲染 HTML（纯文本预览）', 'error');
     } else {
-      const missing = Object.entries(libReady).filter(([k, r]) => !r && k !== 'mermaid').map(([n]) => n);
+      const missing = Object.entries(libReady).filter(([k, r]) => !r && k !== 'mermaid' && k !== 'katex').map(([n]) => n);
       if (missing.length) setStatus(`渲染完成（部分功能受限: ${missing.join(', ')}）`, 'warning');
       else setStatus('渲染完成', 'success');
     }
@@ -1444,6 +1463,12 @@ async function renderMarkdown(text, name, opts = {}) {
       mermaidCtl.maybeRerenderMermaidForTheme();
     }
   }
+}
+
+/** 按需动态加载 export.js 再导出（首屏不加载导出模块） */
+async function triggerExportHTML() {
+  const { exportHTML } = await import('./export.js');
+  return exportHTML({ state, contentEl: DOM.content, hasDomPurify: libReady.dompurify, finishEdit: (...a) => editSession.finishBlockEdit(...a), renderMarkdown: (...a) => renderMarkdown(...a), setStatus: (...a) => setStatus(...a), trustedContainers: trustedMermaidContainers });
 }
 
 function bindEvents() {
@@ -1661,7 +1686,7 @@ function bindEvents() {
 
   DOM.copyHtmlBtn.addEventListener('click', async () => {
     if (!state.rawText) { setStatus('没有可导出的内容', 'warning'); return; }
-    await exportHTML({ state, contentEl: DOM.content, hasDomPurify: libReady.dompurify, finishEdit: (...a) => editSession.finishBlockEdit(...a), renderMarkdown: (...a) => renderMarkdown(...a), setStatus: (...a) => setStatus(...a), trustedContainers: trustedMermaidContainers });
+    await triggerExportHTML();
     DOM.copyHtmlBtn.textContent = '✅ 已导出';
     DOM.copyHtmlBtn.classList.add('copied');
     setTimeout(() => {
@@ -1780,7 +1805,7 @@ function bindEvents() {
       }
       if (e.key.toLowerCase() === 's') {
         e.preventDefault();
-        if (e.shiftKey) exportHTML({ state, contentEl: DOM.content, hasDomPurify: libReady.dompurify, finishEdit: (...a) => editSession.finishBlockEdit(...a), renderMarkdown: (...a) => renderMarkdown(...a), setStatus: (...a) => setStatus(...a), trustedContainers: trustedMermaidContainers });
+        if (e.shiftKey) triggerExportHTML();
         else saveCurrentFile();
       }
       if (e.key === '\\' || e.key === '|') {
@@ -1889,14 +1914,6 @@ function init() {
   registerServiceWorker();
 
   setStatus('就绪 · 按 Ctrl+O 打开文件 · 按 ? 查看关于与快捷键');
-
-  // 页面空闲时预热 AnyDoc 引擎（约 6.7MB wasm），首次打开 Office/PDF 免等待
-  const warmUp = () => { warmUpAnyDoc(); };
-  if ('requestIdleCallback' in window) {
-    window.requestIdleCallback(warmUp, { timeout: 3000 });
-  } else {
-    setTimeout(warmUp, 2000);
-  }
 }
 
 init();

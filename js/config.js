@@ -19,6 +19,9 @@ export const CONFIG = {
   SOURCE_LINE_HEIGHT: 22,
   SOURCE_OVERSCAN: 16,
   MERMAID_SRC: 'vendor/mermaid.min.js',
+  KATEX_CSS_SRC: 'vendor/katex.min.css',
+  KATEX_JS_SRC: 'vendor/katex.min.js',
+  KATEX_AUTO_RENDER_SRC: 'vendor/auto-render.min.js',
   // 需与 vendor/VERSIONS 中的 katex 版本同步
   KATEX_VERSION: '0.18.1',
   ANYDOC_EXTENSIONS: ['.doc', '.docx', '.docm', '.ppt', '.pptx', '.pptm', '.ppsx',
