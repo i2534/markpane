@@ -1,7 +1,7 @@
 /** @typedef {'split'|'render'|'source'} LayoutMode */
 
 export const CONFIG = {
-  APP_VERSION: '1.0.0',
+  APP_VERSION: '1.0.1',
   DEBOUNCE_DELAY: 100,
   AUTO_SAVE_STORAGE_KEY: 'md-renderer-auto-save',
   AUTO_SAVE_DEBOUNCE_MS: 1500,
