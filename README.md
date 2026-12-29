@@ -74,7 +74,7 @@ GitHub Pages 固定给资源加 max-age=600（约 10 分钟），更新最多延
 
     index.html          页面骨架
     manifest.json       PWA 清单（含 file_handlers）
-    sw.js               最小 Service Worker（pass-through，不缓存任何资源）
+    sw.js               Service Worker：核心壳预缓存 + 离线秒开 + 后台更新；重型按需库运行时缓存
     js/                 应用逻辑
       app.js            入口：渲染编排、布局/主题、文件加载与事件绑定
       deps.js           按需懒加载：Mermaid / KaTeX / 导出模块
